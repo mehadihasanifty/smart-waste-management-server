@@ -4,6 +4,9 @@
   "description": "",
   "main": "index.js",
   "scripts": {
+    "dev": "node --watch index.js",
+    "build": "tsc -p tsconfig.json",
+    "start": "node index.js",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "keywords": [],
@@ -23,6 +26,7 @@
     "mongodb": "^7.10.1",
     "mongoose": "^9.13.6",
     "multer": "^2.5.0",
+    "sonner": "^2.0.8",
     "sslcommerz-lts": "^1.2.0",
     "zod": "^4.6.7"
   },
