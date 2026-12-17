@@ -117,6 +117,150 @@ function requestBucket(status) {
   return "other";
 }
 
+function customerRequestOwnerFilter(customerId) {
+  const ownerIds = [customerId];
+  if (ObjectId.isValid(customerId)) ownerIds.push(new ObjectId(customerId));
+  return {
+    $or: [
+      { customerId: { $in: ownerIds } },
+      { $and: [{ customerId: { $exists: false } }, { userId: { $in: ownerIds } }] },
+      { $and: [{ customerId: { $exists: false } }, { userId: { $exists: false } }, { customer_id: { $in: ownerIds } }] },
+      { $and: [{ customerId: { $exists: false } }, { userId: { $exists: false } }, { customer_id: { $exists: false } }, { "customer.id": { $in: ownerIds } }] },
+      { $and: [{ customerId: { $exists: false } }, { userId: { $exists: false } }, { customer_id: { $exists: false } }, { "customer.id": { $exists: false } }, { "customer._id": { $in: ownerIds } }] },
+      { $and: [{ customerId: { $exists: false } }, { userId: { $exists: false } }, { customer_id: { $exists: false } }, { "customer.id": { $exists: false } }, { "customer._id": { $exists: false } }, { "customer.userId": { $in: ownerIds } }] },
+    ],
+  };
+}
+
+function requestStatusFilter(status) {
+  const statusAliases = {
+    REQUESTED: ["requested", "pending", "awaiting approval", "pending approval"],
+    APPROVED: ["approved"],
+    SCHEDULED: ["scheduled", "pickup scheduled", "confirmed", "assigned"],
+    IN_PROGRESS: ["in progress", "collection started", "picked up"],
+    COLLECTED: ["collected", "done"],
+    COMPLETED: ["completed"],
+    CANCELLED: ["cancelled", "canceled"],
+    REJECTED: ["rejected", "declined"],
+  };
+  const patterns = (statusAliases[status] ?? [status]).map((value) => {
+    const escaped = value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`^${escaped.replace(/\s+/g, "[ _-]+")}$`, "i");
+  });
+  return {
+    $or: [
+      { status: { $in: patterns } },
+      { requestStatus: { $in: patterns } },
+      { collectionStatus: { $in: patterns } },
+    ],
+  };
+}
+
+function requestCategories(request) {
+  if (Array.isArray(request.items) && request.items.length) {
+    return request.items.map((rawItem) => {
+      const item = rawItem && typeof rawItem === "object" ? rawItem : {};
+      return ({
+      categoryId: firstText(item.categoryId),
+      name: firstText(item.categoryName, item.name) || "Waste category",
+      estimatedWeightKg: item.estimatedWeightKg ?? null,
+      actualWeightKg: item.actualWeightKg ?? item.collectedWeightKg ?? null,
+      description: firstText(item.description),
+      unitPricePerKg: item.unitPricePerKg ?? null,
+      priceCurrency: firstText(item.priceCurrency) || null,
+      estimatedFee: item.estimatedFee ?? null,
+      finalFee: item.finalFee ?? item.collectionFee ?? null,
+      });
+    });
+  }
+
+  return requestCategoryName(request).split(", ").filter(Boolean).map((name) => ({
+    categoryId: "",
+    name,
+    estimatedWeightKg: null,
+    actualWeightKg: null,
+    description: "",
+    unitPricePerKg: null,
+    priceCurrency: null,
+    estimatedFee: null,
+    finalFee: null,
+  }));
+}
+
+function optionalAmount(...values) {
+  for (const value of values) {
+    if (value === null || value === undefined || value === "") continue;
+    const candidate = value && typeof value === "object" ? value.amount ?? value.value : value;
+    const parsed = typeof candidate === "number" ? candidate : Number(candidate);
+    if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+  }
+  return null;
+}
+
+function toCustomerRequestDetails(request, operator = null) {
+  const status = firstText(request.status, request.requestStatus, request.collectionStatus) || "Unknown";
+  const pickup = request.pickup && typeof request.pickup === "object" ? request.pickup : {};
+  const embeddedOperator = request.operator ?? request.assignedOperator ?? request.operatorInfo ?? {};
+  const operatorName = firstText(embeddedOperator.name, embeddedOperator.fullName, embeddedOperator.displayName, request.operatorName, request.assignedOperatorName, operator?.name);
+  const operatorPhone = firstText(embeddedOperator.phoneNumber, embeddedOperator.phone, request.operatorPhoneNumber, operator?.phoneNumber, operator?.phone);
+  const operatorEmail = firstText(embeddedOperator.email, request.operatorEmail, operator?.email);
+  const estimatedFee = optionalAmount(request.estimatedTotalFee, request.estimatedFee, request.estimatedCollectionFee);
+  const finalFee = optionalAmount(request.finalCollectionFee, request.finalFee, request.collectionFee, request.totalFee, request.finalAmount, request.payment?.amount);
+  const currency = firstText(request.estimatedTotalFeeCurrency, request.currency, request.paymentCurrency, request.payment?.currency) || null;
+  const recycling = request.recyclingSummary ?? request.recycling?.summary ?? request.recyclingNotes ?? request.sortingSummary;
+  const recyclingBreakdown = recycling && typeof recycling === "object" ? [
+    ["Recycled", optionalAmount(recycling.recycledWeightKg, recycling.recycledKg)],
+    ["Reused", optionalAmount(recycling.reusedWeightKg, recycling.reusedKg)],
+    ["Composted", optionalAmount(recycling.compostedWeightKg, recycling.compostedKg)],
+    ["Disposed", optionalAmount(recycling.disposedWeightKg, recycling.disposedKg)],
+  ].filter(([, amount]) => amount !== null).map(([label, amount]) => `${label}: ${amount} kg`).join(" · ") : "";
+  const recyclingSummary = typeof recycling === "string"
+    ? recycling
+    : recycling && typeof recycling === "object"
+      ? firstText(recycling.summary, recycling.notes, recycling.description) || recyclingBreakdown
+      : "";
+  const itemActualWeights = Array.isArray(request.items)
+    ? request.items.map((item) => optionalAmount(item?.actualWeightKg, item?.collectedWeightKg)).filter((value) => value !== null)
+    : [];
+
+  return {
+    id: String(request._id),
+    requestNumber: firstText(request.requestNumber, request.referenceNumber, request.trackingId) || String(request._id),
+    status,
+    paymentStatus: firstText(request.paymentStatus, request.payment?.status) || "UNPAID",
+    createdAt: requestDate(request.createdAt),
+    updatedAt: requestDate(request.updatedAt),
+    requestedAt: requestDate(request.requestedAt ?? request.createdAt),
+    approvedAt: requestDate(request.approvedAt ?? request.approvalDate),
+    scheduledAt: requestDate(request.scheduledAt ?? request.scheduledDate ?? pickup.scheduledDate),
+    collectionStartedAt: requestDate(request.collectionStartedAt ?? request.pickedUpAt),
+    completedAt: requestDate(request.completedAt ?? request.completedDate ?? request.collectionDate),
+    cancelledAt: requestDate(request.cancelledAt ?? request.canceledAt),
+    categories: requestCategories(request),
+    actualTotalWeightKg: optionalAmount(request.actualTotalWeightKg, request.totalWeightKg, request.collectedWeightKg, request.actualWeightKg)
+      ?? (itemActualWeights.length ? itemActualWeights.reduce((total, value) => total + value, 0) : null),
+    pickup: {
+      address: firstText(pickup.address, request.pickupAddress, request.address),
+      area: firstText(pickup.serviceAreaName, pickup.area, pickup.city, request.serviceAreaName),
+      preferredDate: requestDate(pickup.preferredDate ?? request.preferredDate),
+      scheduledDate: requestDate(request.scheduledDate ?? request.pickupDate ?? pickup.scheduledDate ?? pickup.preferredDate),
+      preferredTimeSlot: firstText(pickup.preferredTimeSlot, request.preferredTimeSlot),
+      instructions: firstText(pickup.additionalInstructions, pickup.instructions, request.additionalInstructions),
+    },
+    operator: operatorName || operatorEmail || operatorPhone
+      ? { name: operatorName || "Assigned operator", email: operatorEmail || null, phoneNumber: operatorPhone || null }
+      : null,
+    estimatedTotalFee: estimatedFee,
+    estimatedFeeByCurrency: request.estimatedTotalFeeByCurrency && typeof request.estimatedTotalFeeByCurrency === "object"
+      ? request.estimatedTotalFeeByCurrency
+      : null,
+    finalCollectionFee: finalFee,
+    currency,
+    collectionNotes: firstText(request.collectionNotes, request.operatorNotes, request.notes),
+    recyclingSummary,
+  };
+}
+
 function requestCategoryName(request) {
   const category = request.categoryName ?? request.wasteCategory ?? request.category ?? request.wasteType;
   if (Array.isArray(category)) {
@@ -650,23 +794,148 @@ app.post(
   },
 );
 
+app.get("/api/customer/collection-requests", requireRole("customer"), async (request, response) => {
+  response.set("Cache-Control", "no-store");
+
+  try {
+    const ownerFilter = customerRequestOwnerFilter(request.authUser.id);
+    const search = typeof request.query.search === "string" ? request.query.search.trim().slice(0, 100) : "";
+    const requestedStatus = typeof request.query.status === "string" ? request.query.status.trim().toUpperCase() : "ALL";
+    const allowedStatuses = new Set(["ALL", "REQUESTED", "APPROVED", "SCHEDULED", "IN_PROGRESS", "COLLECTED", "COMPLETED", "CANCELLED", "REJECTED"]);
+    if (!allowedStatuses.has(requestedStatus)) {
+      return response.status(400).json({ message: "Choose a valid request status filter." });
+    }
+
+    const filters = [ownerFilter];
+    if (search) {
+      const escapedSearch = search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      filters.push({
+        $or: [
+          { requestNumber: { $regex: escapedSearch, $options: "i" } },
+          { referenceNumber: { $regex: escapedSearch, $options: "i" } },
+          { trackingId: { $regex: escapedSearch, $options: "i" } },
+        ],
+      });
+    }
+    if (requestedStatus !== "ALL") filters.push(requestStatusFilter(requestedStatus));
+
+    const sortOrder = request.query.sort === "oldest" ? 1 : -1;
+    const records = await mongoClient
+      .db()
+      .collection("collectionRequests")
+      .find({ $and: filters })
+      .project({
+        requestNumber: 1, referenceNumber: 1, trackingId: 1,
+        items: 1, categoryName: 1, wasteCategory: 1, category: 1, wasteType: 1,
+        status: 1, requestStatus: 1, collectionStatus: 1,
+        createdAt: 1, requestedAt: 1, updatedAt: 1,
+        scheduledAt: 1, scheduledDate: 1, pickupDate: 1, collectionDate: 1,
+        preferredDate: 1, pickup: 1,
+        estimatedTotalFee: 1, estimatedFee: 1, estimatedCollectionFee: 1,
+        estimatedTotalFeeByCurrency: 1,
+        finalCollectionFee: 1, finalFee: 1, collectionFee: 1, totalFee: 1, finalAmount: 1,
+        paymentStatus: 1, payment: 1, paymentCurrency: 1, currency: 1,
+      })
+      .sort({ createdAt: sortOrder, _id: sortOrder })
+      .toArray();
+
+    response.json({ requests: records.map((record) => ({
+      id: String(record._id),
+      requestNumber: firstText(record.requestNumber, record.referenceNumber, record.trackingId) || String(record._id),
+      categoryNames: requestCategories(record).map((item) => item.name),
+      status: firstText(record.status, record.requestStatus, record.collectionStatus) || "Unknown",
+      paymentStatus: firstText(record.paymentStatus, record.payment?.status) || "UNPAID",
+      createdAt: requestDate(record.createdAt ?? record.requestedAt),
+      pickupDate: requestDate(record.scheduledDate ?? record.pickupDate ?? record.collectionDate ?? record.pickup?.preferredDate ?? record.preferredDate),
+      estimatedTotalFee: optionalAmount(record.estimatedTotalFee, record.estimatedFee, record.estimatedCollectionFee),
+      estimatedFeeByCurrency: record.estimatedTotalFeeByCurrency ?? null,
+      finalCollectionFee: optionalAmount(record.finalCollectionFee, record.finalFee, record.collectionFee, record.totalFee),
+      currency: firstText(record.estimatedTotalFeeCurrency, record.paymentCurrency, record.currency, record.payment?.currency) || null,
+    })) });
+  } catch (error) {
+    console.error("Failed to load customer collection requests.", error);
+    response.status(503).json({ message: "Your collection requests are temporarily unavailable." });
+  }
+});
+
+app.get("/api/customer/collection-requests/:id", requireRole("customer"), async (request, response) => {
+  response.set("Cache-Control", "no-store");
+  const requestId = typeof request.params.id === "string" ? request.params.id : "";
+  if (!ObjectId.isValid(requestId)) return response.status(404).json({ message: "Collection request not found." });
+
+  try {
+    const database = mongoClient.db();
+    const record = await database.collection("collectionRequests").findOne({
+      $and: [customerRequestOwnerFilter(request.authUser.id), { _id: new ObjectId(requestId) }],
+    });
+    if (!record) return response.status(404).json({ message: "Collection request not found." });
+
+    const embeddedOperator = record.operator ?? record.assignedOperator ?? record.operatorInfo ?? {};
+    const operatorId = firstText(record.operatorId, record.assignedOperatorId, embeddedOperator.userId, embeddedOperator.id, embeddedOperator._id?.toString?.());
+    let operatorRecord = null;
+    if (operatorId) {
+      const operatorIds = [operatorId];
+      if (ObjectId.isValid(operatorId)) operatorIds.push(new ObjectId(operatorId));
+      operatorRecord = await database.collection("user").findOne(
+        { _id: { $in: operatorIds }, role: { $regex: /^operator$/i } },
+        { projection: { name: 1, email: 1, phoneNumber: 1, phone: 1, role: 1 } },
+      );
+    }
+
+    return response.json({ request: toCustomerRequestDetails(record, operatorRecord) });
+  } catch (error) {
+    console.error("Failed to load customer collection request details.", error);
+    return response.status(503).json({ message: "Request details are temporarily unavailable." });
+  }
+});
+
+app.post("/api/customer/collection-requests/:id/cancel", requireRole("customer"), async (request, response) => {
+  response.set("Cache-Control", "no-store");
+  const requestId = typeof request.params.id === "string" ? request.params.id : "";
+  if (!ObjectId.isValid(requestId)) return response.status(404).json({ message: "Collection request not found." });
+
+  try {
+    const database = mongoClient.db();
+    const eligibleStatus = /^(requested|approved|scheduled)$/i;
+    const result = await database.collection("collectionRequests").updateOne({
+      $and: [
+        customerRequestOwnerFilter(request.authUser.id),
+        { _id: new ObjectId(requestId) },
+        { $or: [
+          { status: eligibleStatus },
+          { status: { $exists: false }, requestStatus: eligibleStatus },
+          { status: { $exists: false }, requestStatus: { $exists: false }, collectionStatus: eligibleStatus },
+        ] },
+      ],
+    }, {
+      $set: {
+        status: "CANCELLED",
+        cancelledAt: new Date(),
+        cancelledBy: request.authUser.id,
+        updatedAt: new Date(),
+      },
+    });
+
+    if (!result.matchedCount) {
+      const ownedRequest = await database.collection("collectionRequests").findOne({
+        $and: [customerRequestOwnerFilter(request.authUser.id), { _id: new ObjectId(requestId) }],
+      }, { projection: { _id: 1 } });
+      if (!ownedRequest) return response.status(404).json({ message: "Collection request not found." });
+      return response.status(409).json({ message: "This request can no longer be cancelled after collection has started or its status changed." });
+    }
+
+    return response.json({ message: "Your collection request was cancelled.", status: "CANCELLED" });
+  } catch (error) {
+    console.error("Failed to cancel customer collection request.", error);
+    return response.status(503).json({ message: "The request could not be cancelled right now." });
+  }
+});
+
 app.get("/api/customer/dashboard/overview", requireRole("customer"), async (request, response) => {
   response.set("Cache-Control", "no-store");
 
   try {
-    const customerId = request.authUser.id;
-    const ownerIds = [customerId];
-    if (ObjectId.isValid(customerId)) ownerIds.push(new ObjectId(customerId));
-
-    const customerFilter = {
-      $or: [
-        { customerId: { $in: ownerIds } },
-        { userId: { $in: ownerIds } },
-        { customer_id: { $in: ownerIds } },
-        { "customer.id": { $in: ownerIds } },
-        { "customer._id": { $in: ownerIds } },
-      ],
-    };
+    const customerFilter = customerRequestOwnerFilter(request.authUser.id);
     // Customer requests use the shared collectionRequests collection; the owner filter comes only from the verified JWT.
     const records = await mongoClient
       .db()
