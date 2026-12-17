@@ -15,6 +15,11 @@ function requiredEnv(name) {
   return value;
 }
 
+function isAllowedProfileImage(image) {
+  if (typeof image !== "string" || !image.startsWith("data:")) return true;
+  return image.length <= 320_000 && /^data:image\/webp;base64,[A-Za-z0-9+/]+={0,2}$/.test(image);
+}
+
 const activeCategoryFilter = {
   $or: [
     { isActive: true },
@@ -506,6 +511,7 @@ function numericInput(value) {
 }
 
 const mongoClient = new MongoClient(requiredEnv("MONGODB_URI"));
+const mongoDatabase = mongoClient.db("smart-waste-management");
 const betterAuthUrl = requiredEnv("BETTER_AUTH_URL").replace(/\/+$/, "");
 const apiJwtAudience = "greenloop-api";
 const googleClientId = process.env.GOOGLE_CLIENT_ID;
@@ -517,7 +523,7 @@ const auth = betterAuth({
   baseURL: betterAuthUrl,
   secret: requiredEnv("BETTER_AUTH_SECRET"),
   trustedOrigins: [frontendUrl],
-  database: mongodbAdapter(mongoClient.db(), { client: mongoClient, transaction: false }),
+  database: mongodbAdapter(mongoDatabase, { client: mongoClient, transaction: false }),
   emailAndPassword: {
     enabled: true,
     minPasswordLength: 8,
@@ -549,7 +555,25 @@ const auth = betterAuth({
         type: "string",
         required: false,
         defaultValue: "customer",
-        input: false,
+        input: true,
+      },
+    },
+  },
+  databaseHooks: {
+    user: {
+      create: {
+        before: async (user) => {
+          const selectedRole = typeof user.role === "string" ? user.role.toLowerCase() : "customer";
+          if (!["customer", "operator"].includes(selectedRole)) return false;
+          if (!isAllowedProfileImage(user.image)) return false;
+          return { data: { ...user, role: selectedRole } };
+        },
+      },
+      update: {
+        before: async (user) => {
+          if (Object.hasOwn(user, "role")) return false;
+          if (!isAllowedProfileImage(user.image)) return false;
+        },
       },
     },
   },
@@ -831,7 +855,7 @@ app.post(
         return response.status(400).json({ message: "One or more files are not valid JPEG, PNG, or WebP images." });
       }
 
-      const database = mongoClient.db();
+      const database = mongoDatabase;
       const areaId = new ObjectId(serviceAreaId);
       const serviceArea = await database.collection("serviceAreas").findOne({
         $and: [activeServiceAreaFilter, { _id: areaId }],
@@ -962,7 +986,7 @@ app.post(
       });
     } catch (error) {
       if (uploadedImageIds.length > 0) {
-        const gridFsBucket = new GridFSBucket(mongoClient.db(), { bucketName: "wasteRequestImages" });
+        const gridFsBucket = new GridFSBucket(mongoDatabase, { bucketName: "wasteRequestImages" });
         await Promise.allSettled(uploadedImageIds.map((id) => gridFsBucket.delete(new ObjectId(id))));
       }
       console.error("Failed to create customer collection request.", error);
@@ -1041,7 +1065,7 @@ app.get("/api/customer/collection-requests/:id", requireRole("customer"), async 
   if (!ObjectId.isValid(requestId)) return response.status(404).json({ message: "Collection request not found." });
 
   try {
-    const database = mongoClient.db();
+    const database = mongoDatabase;
     const record = await database.collection("collectionRequests").findOne({
       $and: [customerRequestOwnerFilter(request.authUser.id), { _id: new ObjectId(requestId) }],
     });
@@ -1072,7 +1096,7 @@ app.post("/api/customer/collection-requests/:id/cancel", requireRole("customer")
   if (!ObjectId.isValid(requestId)) return response.status(404).json({ message: "Collection request not found." });
 
   try {
-    const database = mongoClient.db();
+    const database = mongoDatabase;
     const eligibleStatus = /^(requested|approved|scheduled)$/i;
     const result = await database.collection("collectionRequests").updateOne({
       $and: [
@@ -1112,7 +1136,7 @@ app.get("/api/customer/payments", requireRole("customer"), async (request, respo
   response.set("Cache-Control", "no-store");
 
   try {
-    const database = mongoClient.db();
+    const database = mongoDatabase;
     const ownedRequests = await database.collection("collectionRequests")
       .find(customerRequestOwnerFilter(request.authUser.id))
       .project({
@@ -1297,7 +1321,7 @@ app.get("/api/operator/dashboard/overview", requireRole("operator"), async (requ
   response.set("Cache-Control", "no-store");
 
   try {
-    const records = await mongoClient.db().collection("collectionRequests")
+    const records = await mongoDatabase.collection("collectionRequests")
       .find(operatorAssignmentFilter(request.authUser.id))
       .project({
         requestNumber: 1, status: 1, requestStatus: 1, collectionStatus: 1,
@@ -1388,7 +1412,7 @@ app.get("/api/operator/requests", requireRole("operator"), async (request, respo
   response.set("Cache-Control", "no-store");
 
   try {
-    const database = mongoClient.db();
+    const database = mongoDatabase;
     const records = await database.collection("collectionRequests")
       .find(operatorAssignmentFilter(request.authUser.id))
       .project({
@@ -1458,7 +1482,7 @@ app.get("/api/operator/requests/:id", requireRole("operator"), async (request, r
   if (!ObjectId.isValid(requestId)) return response.status(404).json({ message: "Assigned request not found." });
 
   try {
-    const database = mongoClient.db();
+    const database = mongoDatabase;
     const record = await database.collection("collectionRequests").findOne({
       $and: [operatorAssignmentFilter(request.authUser.id), { _id: new ObjectId(requestId) }],
     });
@@ -1545,7 +1569,7 @@ app.patch("/api/operator/requests/:id/schedule", requireRole("operator"), async 
   if (!allowedTimeSlots.has(pickupTimeSlot)) return response.status(400).json({ message: "Choose one of the available pickup time slots." });
 
   try {
-    const database = mongoClient.db();
+    const database = mongoDatabase;
     const ownedRequestFilter = { $and: [operatorAssignmentFilter(request.authUser.id), { _id: new ObjectId(requestId) }] };
     const record = await database.collection("collectionRequests").findOne(ownedRequestFilter, { projection: { status: 1, requestStatus: 1, collectionStatus: 1 } });
     if (!record) return response.status(404).json({ message: "Assigned request not found." });
@@ -1580,7 +1604,7 @@ app.post("/api/operator/requests/:id/start", requireRole("operator"), async (req
   if (!ObjectId.isValid(requestId)) return response.status(404).json({ message: "Assigned request not found." });
 
   try {
-    const database = mongoClient.db();
+    const database = mongoDatabase;
     const ownerFilter = { $and: [operatorAssignmentFilter(request.authUser.id), { _id: new ObjectId(requestId) }] };
     const record = await database.collection("collectionRequests").findOne(ownerFilter, { projection: { status: 1, requestStatus: 1, collectionStatus: 1 } });
     if (!record) return response.status(404).json({ message: "Assigned request not found." });
@@ -1634,7 +1658,7 @@ app.post(
       }
       if (proofFile && !hasValidImageSignature(proofFile)) return response.status(400).json({ message: "Collection proof must be a valid JPEG, PNG, or WebP image." });
 
-      const database = mongoClient.db();
+      const database = mongoDatabase;
       const ownerFilter = { $and: [operatorAssignmentFilter(request.authUser.id), { _id: new ObjectId(requestId) }] };
       const record = await database.collection("collectionRequests").findOne(ownerFilter);
       if (!record) return response.status(404).json({ message: "Assigned request not found." });
@@ -1724,7 +1748,7 @@ app.post(
       });
     } catch (error) {
       if (proofFileId) {
-        await new GridFSBucket(mongoClient.db(), { bucketName: "collectionProofImages" }).delete(new ObjectId(proofFileId)).catch(() => {});
+        await new GridFSBucket(mongoDatabase, { bucketName: "collectionProofImages" }).delete(new ObjectId(proofFileId)).catch(() => {});
       }
       console.error("Failed to save operator collection details.", error);
       return response.status(503).json({ message: "Collection details could not be saved right now." });
@@ -1738,7 +1762,7 @@ app.post("/api/operator/requests/:id/confirm-final-fee", requireRole("operator")
   if (!ObjectId.isValid(requestId)) return response.status(404).json({ message: "Assigned request not found." });
 
   try {
-    const database = mongoClient.db();
+    const database = mongoDatabase;
     const ownerFilter = { $and: [operatorAssignmentFilter(request.authUser.id), { _id: new ObjectId(requestId) }] };
     const record = await database.collection("collectionRequests").findOne(ownerFilter, {
       projection: { status: 1, requestStatus: 1, collectionStatus: 1, items: 1 },
@@ -1789,7 +1813,7 @@ app.post("/api/operator/requests/:id/confirm-final-fee", requireRole("operator")
 app.get("/api/operator/recycling", requireRole("operator"), async (request, response) => {
   response.set("Cache-Control", "no-store");
   try {
-    const database = mongoClient.db();
+    const database = mongoDatabase;
     const [records, centers] = await Promise.all([
       database.collection("collectionRequests")
         .find(operatorAssignmentFilter(request.authUser.id))
@@ -1841,7 +1865,7 @@ app.post("/api/operator/recycling/:id", requireRole("operator"), async (request,
   }
 
   try {
-    const database = mongoClient.db();
+    const database = mongoDatabase;
     const ownerFilter = { $and: [operatorAssignmentFilter(request.authUser.id), { _id: new ObjectId(requestId) }] };
     const record = await database.collection("collectionRequests").findOne(ownerFilter);
     if (!record) return response.status(404).json({ message: "Assigned request not found." });
@@ -1934,7 +1958,7 @@ app.post("/api/operator/recycling/:id/complete", requireRole("operator"), async 
   const requestId = typeof request.params.id === "string" ? request.params.id : "";
   if (!ObjectId.isValid(requestId)) return response.status(404).json({ message: "Assigned request not found." });
   try {
-    const database = mongoClient.db();
+    const database = mongoDatabase;
     const ownerFilter = { $and: [operatorAssignmentFilter(request.authUser.id), { _id: new ObjectId(requestId) }] };
     const record = await database.collection("collectionRequests").findOne(ownerFilter);
     if (!record) return response.status(404).json({ message: "Assigned request not found." });
@@ -1960,7 +1984,7 @@ app.post("/api/operator/recycling/:id/complete", requireRole("operator"), async 
 app.get("/api/admin/requests", requireRole("admin"), async (request, response) => {
   response.set("Cache-Control", "no-store");
   try {
-    const records = await mongoClient.db().collection("collectionRequests")
+    const records = await mongoDatabase.collection("collectionRequests")
       .find({})
       .project({ requestNumber: 1, referenceNumber: 1, trackingId: 1, status: 1, requestStatus: 1, collectionStatus: 1, paymentStatus: 1, payment: 1, processingStatus: 1, updatedAt: 1, createdAt: 1 })
       .sort({ updatedAt: -1, createdAt: -1 })
@@ -1985,7 +2009,7 @@ app.get("/api/admin/requests/:id", requireRole("admin"), async (request, respons
   const requestId = typeof request.params.id === "string" ? request.params.id : "";
   if (!ObjectId.isValid(requestId)) return response.status(404).json({ message: "Collection request not found." });
   try {
-    const record = await mongoClient.db().collection("collectionRequests").findOne({ _id: new ObjectId(requestId) });
+    const record = await mongoDatabase.collection("collectionRequests").findOne({ _id: new ObjectId(requestId) });
     if (!record) return response.status(404).json({ message: "Collection request not found." });
     return response.json({ request: {
       id: String(record._id),
