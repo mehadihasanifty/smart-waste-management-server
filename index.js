@@ -5,7 +5,7 @@ import { betterAuth } from "better-auth";
 import { jwt } from "better-auth/plugins";
 import { mongodbAdapter } from "better-auth/adapters/mongodb";
 import { toNodeHandler } from "better-auth/node";
-import { MongoClient } from "mongodb";
+import { MongoClient, ObjectId } from "mongodb";
 
 function requiredEnv(name) {
   const value = process.env[name];
@@ -80,6 +80,58 @@ function categoryPrice(category) {
       : null;
 
   return typeof price === "number" && Number.isFinite(price) && price >= 0 ? price : null;
+}
+
+function numericAmount(...values) {
+  for (const value of values) {
+    if (value === null || value === undefined || value === "") continue;
+    const candidate = value && typeof value === "object"
+      ? value.amount ?? value.value ?? value.kg ?? value.toString?.()
+      : value;
+    const parsed = typeof candidate === "number" ? candidate : Number(candidate);
+    if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+  }
+  return 0;
+}
+
+function requestStatus(request) {
+  return firstText(request.status, request.requestStatus, request.collectionStatus)
+    .toLowerCase()
+    .replace(/[_-]+/g, " ");
+}
+
+function requestBucket(status) {
+  if (["pending", "requested", "awaiting approval", "pending approval"].includes(status)) return "pending";
+  if (["scheduled", "pickup scheduled", "confirmed", "assigned", "approved", "in progress"].includes(status)) return "scheduled";
+  if (["completed", "collected", "done"].includes(status)) return "completed";
+  return "other";
+}
+
+function requestCategoryName(request) {
+  const category = request.categoryName ?? request.wasteCategory ?? request.category ?? request.wasteType;
+  if (Array.isArray(category)) {
+    return category.map((item) => typeof item === "string" ? item : firstText(item?.name, item?.categoryName)).filter(Boolean).join(", ");
+  }
+  return typeof category === "string" ? category : firstText(category?.name, category?.categoryName);
+}
+
+function requestDate(value) {
+  if (!value) return null;
+  const date = value instanceof Date ? value : new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+function toCustomerRequest(request) {
+  const createdAt = requestDate(request.createdAt);
+  const pickupDate = requestDate(request.scheduledDate ?? request.pickupDate ?? request.collectionDate ?? request.preferredDate);
+  return {
+    id: String(request._id),
+    reference: firstText(request.referenceNumber, request.requestNumber, request.trackingId),
+    category: requestCategoryName(request),
+    status: firstText(request.status, request.requestStatus, request.collectionStatus) || "Unknown",
+    createdAt,
+    pickupDate,
+  };
 }
 
 function toPublicCategory(category) {
@@ -270,6 +322,122 @@ app.get("/api/categories", async (_request, response) => {
 
 app.get("/api/health", (_request, response) => {
   response.json({ status: "ok" });
+});
+
+app.get("/api/customer/dashboard/overview", requireRole("customer"), async (request, response) => {
+  response.set("Cache-Control", "no-store");
+
+  try {
+    const customerId = request.authUser.id;
+    const ownerIds = [customerId];
+    if (ObjectId.isValid(customerId)) ownerIds.push(new ObjectId(customerId));
+
+    const customerFilter = {
+      $or: [
+        { customerId: { $in: ownerIds } },
+        { userId: { $in: ownerIds } },
+        { customer_id: { $in: ownerIds } },
+        { "customer.id": { $in: ownerIds } },
+        { "customer._id": { $in: ownerIds } },
+      ],
+    };
+    // Customer requests use the shared collectionRequests collection; the owner filter comes only from the verified JWT.
+    const records = await mongoClient
+      .db()
+      .collection("collectionRequests")
+      .find(customerFilter)
+      .project({
+        referenceNumber: 1,
+        requestNumber: 1,
+        trackingId: 1,
+        categoryName: 1,
+        wasteCategory: 1,
+        category: 1,
+        wasteType: 1,
+        status: 1,
+        requestStatus: 1,
+        collectionStatus: 1,
+        createdAt: 1,
+        scheduledDate: 1,
+        pickupDate: 1,
+        collectionDate: 1,
+        preferredDate: 1,
+        collectedWeightKg: 1,
+        actualWeightKg: 1,
+        totalWeightKg: 1,
+        weightKg: 1,
+        wasteWeightKg: 1,
+        collectedWeight: 1,
+        weight: 1,
+        paymentStatus: 1,
+        isPaid: 1,
+        amountPaid: 1,
+        paidAmount: 1,
+        totalAmountPaid: 1,
+        paymentAmount: 1,
+        feePaid: 1,
+        amount: 1,
+        payment: 1,
+        paymentCurrency: 1,
+        currency: 1,
+      })
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    const statusOverview = { pending: 0, scheduled: 0, completed: 0, other: 0 };
+    let totalWasteCollectedKg = 0;
+    let totalAmountPaid = 0;
+    const paidCurrencies = new Set();
+
+    for (const record of records) {
+      const bucket = requestBucket(requestStatus(record));
+      statusOverview[bucket] += 1;
+
+      if (bucket === "completed") {
+        totalWasteCollectedKg += numericAmount(
+          record.collectedWeightKg,
+          record.actualWeightKg,
+          record.totalWeightKg,
+          record.weightKg,
+          record.wasteWeightKg,
+          record.collectedWeight,
+          record.weight,
+        );
+      }
+
+      const paymentStatus = firstText(record.paymentStatus, record.payment?.status).toLowerCase();
+      if (record.isPaid === true || ["paid", "succeeded", "captured", "complete", "completed"].includes(paymentStatus)) {
+        totalAmountPaid += numericAmount(
+          record.amountPaid,
+          record.paidAmount,
+          record.totalAmountPaid,
+          record.paymentAmount,
+          record.feePaid,
+          record.payment?.amount,
+          record.amount,
+        );
+        const currency = firstText(record.paymentCurrency, record.currency, record.payment?.currency);
+        if (currency) paidCurrencies.add(currency);
+      }
+    }
+
+    response.json({
+      stats: {
+        totalRequests: records.length,
+        pendingRequests: statusOverview.pending,
+        scheduledPickups: statusOverview.scheduled,
+        completedCollections: statusOverview.completed,
+        totalWasteCollectedKg,
+        totalAmountPaid,
+        currency: paidCurrencies.size === 1 ? [...paidCurrencies][0] : null,
+      },
+      statusOverview,
+      recentRequests: records.slice(0, 6).map(toCustomerRequest),
+    });
+  } catch (error) {
+    console.error("Failed to load customer dashboard overview.", error);
+    response.status(503).json({ message: "Your dashboard is temporarily unavailable." });
+  }
 });
 
 app.get("/api/private/me", requireAuth, (request, response) => {
