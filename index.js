@@ -178,12 +178,37 @@ function requestStatusFilter(status) {
   };
 }
 
+function operatorStatusFilter(statuses) {
+  const patterns = statuses.map((status) => {
+    const escaped = status.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`^${escaped.replace(/\s+/g, "[ _-]+")}$`, "i");
+  });
+  return {
+    $or: [
+      { status: { $in: patterns } },
+      { status: { $exists: false }, requestStatus: { $in: patterns } },
+      { status: { $exists: false }, requestStatus: { $exists: false }, collectionStatus: { $in: patterns } },
+    ],
+  };
+}
+
+function dateKeyInDhaka(date = new Date()) {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Dhaka",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(date);
+  const fields = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  return `${fields.year}-${fields.month}-${fields.day}`;
+}
+
 function requestCategories(request) {
   if (Array.isArray(request.items) && request.items.length) {
     return request.items.map((rawItem) => {
       const item = rawItem && typeof rawItem === "object" ? rawItem : {};
       return ({
-      categoryId: firstText(item.categoryId),
+      categoryId: firstText(item.categoryId?.toString?.()),
       name: firstText(item.categoryName, item.name) || "Waste category",
       estimatedWeightKg: item.estimatedWeightKg ?? null,
       actualWeightKg: item.actualWeightKg ?? item.collectedWeightKg ?? null,
@@ -266,7 +291,7 @@ function toCustomerRequestDetails(request, operator = null) {
       area: firstText(pickup.serviceAreaName, pickup.area, pickup.city, request.serviceAreaName),
       preferredDate: requestDate(pickup.preferredDate ?? request.preferredDate),
       scheduledDate: requestDate(request.scheduledDate ?? request.pickupDate ?? pickup.scheduledDate ?? pickup.preferredDate),
-      preferredTimeSlot: firstText(pickup.preferredTimeSlot, request.preferredTimeSlot),
+      preferredTimeSlot: firstText(request.scheduledTimeSlot, pickup.scheduledTimeSlot, pickup.preferredTimeSlot, request.preferredTimeSlot),
       instructions: firstText(pickup.additionalInstructions, pickup.instructions, request.additionalInstructions),
     },
     operator: operatorName || operatorEmail || operatorPhone
@@ -512,6 +537,16 @@ function parseWasteRequestUploads(request, response, next) {
     const message = error instanceof multer.MulterError && error.code === "LIMIT_FILE_SIZE"
       ? "Each waste image must be 3 MB or smaller."
       : error.message || "The uploaded files could not be processed.";
+    return response.status(400).json({ message });
+  });
+}
+
+function parseCollectionProofUpload(request, response, next) {
+  wasteImageUpload.single("collectionProof")(request, response, (error) => {
+    if (!error) return next();
+    const message = error instanceof multer.MulterError && error.code === "LIMIT_FILE_SIZE"
+      ? "Collection proof image must be 3 MB or smaller."
+      : error.message || "The collection proof image could not be processed.";
     return response.status(400).json({ message });
   });
 }
@@ -1299,6 +1334,329 @@ app.get("/api/operator/dashboard/overview", requireRole("operator"), async (requ
     return response.status(503).json({ message: "Your operator dashboard is temporarily unavailable." });
   }
 });
+
+app.get("/api/operator/requests", requireRole("operator"), async (request, response) => {
+  response.set("Cache-Control", "no-store");
+
+  try {
+    const database = mongoClient.db();
+    const records = await database.collection("collectionRequests")
+      .find(operatorAssignmentFilter(request.authUser.id))
+      .project({
+        requestNumber: 1, referenceNumber: 1, trackingId: 1,
+        customerId: 1, userId: 1, customer_id: 1, customer: 1, customerName: 1, customerFullName: 1,
+        pickup: 1, pickupAddress: 1, address: 1, serviceAreaName: 1, preferredDate: 1, pickupDate: 1, scheduledDate: 1,
+        items: 1, categoryName: 1, wasteCategory: 1, category: 1, wasteType: 1,
+        estimatedTotalWeightKg: 1, totalEstimatedWeightKg: 1, estimatedWeightKg: 1, weightKg: 1,
+        estimatedQuantityKg: 1, status: 1, requestStatus: 1, collectionStatus: 1, createdAt: 1,
+      })
+      .sort({ createdAt: -1, _id: -1 })
+      .toArray();
+
+    const userIds = new Set();
+    const toIds = (record) => {
+      const customer = record.customer && typeof record.customer === "object" ? record.customer : {};
+      const id = firstText(record.customerId?.toString?.(), record.userId?.toString?.(), record.customer_id?.toString?.(), customer.userId?.toString?.(), customer.id?.toString?.(), customer._id?.toString?.());
+      if (id) {
+        userIds.add(id);
+        if (ObjectId.isValid(id)) userIds.add(new ObjectId(id));
+      }
+      return id;
+    };
+    const customerIds = records.map(toIds);
+    const customerUsers = userIds.size
+      ? await database.collection("user").find({ _id: { $in: [...userIds] } }, { projection: { name: 1, fullName: 1 } }).toArray()
+      : [];
+    const usersById = new Map(customerUsers.map((user) => [String(user._id), user]));
+
+    const requests = records.map((record, index) => {
+      const customer = record.customer && typeof record.customer === "object" ? record.customer : {};
+      const customerId = customerIds[index];
+      const user = customerId ? usersById.get(customerId) : null;
+      const items = requestCategories(record).map((item) => ({
+        categoryName: item.name,
+        estimatedWeightKg: optionalAmount(item.estimatedWeightKg),
+      }));
+      const itemWeights = items.map((item) => item.estimatedWeightKg).filter((weight) => weight !== null);
+      const estimatedWeightKg = optionalAmount(
+        record.estimatedTotalWeightKg, record.totalEstimatedWeightKg,
+        record.estimatedWeightKg, record.weightKg, record.estimatedQuantityKg,
+      ) ?? (itemWeights.length ? itemWeights.reduce((total, weight) => total + weight, 0) : null);
+      const pickup = record.pickup && typeof record.pickup === "object" ? record.pickup : {};
+      return {
+        id: String(record._id),
+        requestNumber: firstText(record.requestNumber, record.referenceNumber, record.trackingId) || String(record._id),
+        customerName: firstText(customer.name, customer.fullName, customer.displayName, record.customerName, record.customerFullName, typeof record.customer === "string" ? record.customer : "", user?.name, user?.fullName) || "Customer",
+        pickupAddress: firstText(pickup.address, record.pickupAddress, record.address) || "Address not provided",
+        serviceArea: firstText(pickup.serviceAreaName, pickup.city, record.serviceAreaName),
+        preferredPickupDate: requestDate(pickup.preferredDate ?? record.preferredDate ?? record.scheduledDate ?? record.pickupDate),
+        categories: items,
+        estimatedWeightKg,
+        status: firstText(record.status, record.requestStatus, record.collectionStatus) || "Unknown",
+      };
+    });
+
+    return response.json({ requests });
+  } catch (error) {
+    console.error("Failed to load operator assigned requests.", error);
+    return response.status(503).json({ message: "Assigned requests are temporarily unavailable." });
+  }
+});
+
+app.get("/api/operator/requests/:id", requireRole("operator"), async (request, response) => {
+  response.set("Cache-Control", "no-store");
+  const requestId = typeof request.params.id === "string" ? request.params.id : "";
+  if (!ObjectId.isValid(requestId)) return response.status(404).json({ message: "Assigned request not found." });
+
+  try {
+    const database = mongoClient.db();
+    const record = await database.collection("collectionRequests").findOne({
+      $and: [operatorAssignmentFilter(request.authUser.id), { _id: new ObjectId(requestId) }],
+    });
+    if (!record) return response.status(404).json({ message: "Assigned request not found." });
+
+    const customer = record.customer && typeof record.customer === "object" ? record.customer : {};
+    const customerId = firstText(record.customerId?.toString?.(), record.userId?.toString?.(), customer.userId?.toString?.(), customer.id?.toString?.(), customer._id?.toString?.());
+    let customerUser = null;
+    if (customerId) {
+      const userIds = [customerId];
+      if (ObjectId.isValid(customerId)) userIds.push(new ObjectId(customerId));
+      customerUser = await database.collection("user").findOne({ _id: { $in: userIds } }, { projection: { name: 1, fullName: 1, email: 1, phoneNumber: 1 } });
+    }
+    const pickup = record.pickup && typeof record.pickup === "object" ? record.pickup : {};
+    const requestItems = requestCategories(record).map((item, index) => ({
+      itemIndex: index,
+      categoryId: item.categoryId,
+      categoryName: item.name,
+      estimatedWeightKg: item.estimatedWeightKg,
+      actualWeightKg: item.actualWeightKg,
+      description: item.description,
+    }));
+
+    return response.json({ request: {
+      id: String(record._id),
+      requestNumber: firstText(record.requestNumber, record.referenceNumber, record.trackingId) || String(record._id),
+      customer: {
+        name: firstText(customer.name, customer.fullName, customer.displayName, record.customerName, typeof record.customer === "string" ? record.customer : "", customerUser?.name, customerUser?.fullName) || "Customer",
+        email: firstText(customer.email, customerUser?.email) || null,
+        phoneNumber: firstText(customer.phoneNumber, customer.phone, customerUser?.phoneNumber) || null,
+      },
+      pickup: {
+        address: firstText(pickup.address, record.pickupAddress, record.address) || "Address not provided",
+        serviceArea: firstText(pickup.serviceAreaName, pickup.city, record.serviceAreaName),
+        preferredDate: requestDate(pickup.preferredDate ?? record.preferredDate),
+        preferredTimeSlot: firstText(pickup.preferredTimeSlot, record.preferredTimeSlot),
+        instructions: firstText(pickup.additionalInstructions, pickup.instructions, record.additionalInstructions),
+        scheduledDate: requestDate(record.scheduledDate ?? pickup.scheduledDate),
+        scheduledTimeSlot: firstText(record.scheduledTimeSlot, pickup.scheduledTimeSlot),
+      },
+      categories: requestItems,
+      status: firstText(record.status, record.requestStatus, record.collectionStatus) || "Unknown",
+      collectionDate: requestDate(record.collectionDate),
+      collectionNotes: firstText(record.collectionNotes, record.operatorNotes),
+      collectionProofFileId: firstText(record.collectionProofFileId) || null,
+      actualTotalWeightKg: optionalAmount(record.actualTotalWeightKg),
+      collectionStartedAt: requestDate(record.collectionStartedAt),
+    } });
+  } catch (error) {
+    console.error("Failed to load operator request details.", error);
+    return response.status(503).json({ message: "Request details are temporarily unavailable." });
+  }
+});
+
+app.patch("/api/operator/requests/:id/schedule", requireRole("operator"), async (request, response) => {
+  response.set("Cache-Control", "no-store");
+  const requestId = typeof request.params.id === "string" ? request.params.id : "";
+  if (!ObjectId.isValid(requestId)) return response.status(404).json({ message: "Assigned request not found." });
+
+  const confirmedPickupDate = typeof request.body?.confirmedPickupDate === "string" ? request.body.confirmedPickupDate : "";
+  const pickupTimeSlot = typeof request.body?.pickupTimeSlot === "string" ? request.body.pickupTimeSlot : "";
+  const parsedDate = /^\d{4}-\d{2}-\d{2}$/.test(confirmedPickupDate)
+    ? new Date(`${confirmedPickupDate}T00:00:00.000Z`)
+    : null;
+  const allowedTimeSlots = new Set(["morning", "midday", "afternoon", "evening"]);
+  if (!parsedDate || Number.isNaN(parsedDate.getTime()) || parsedDate.toISOString().slice(0, 10) !== confirmedPickupDate || confirmedPickupDate < dateKeyInDhaka()) {
+    return response.status(400).json({ message: "Choose a valid confirmed pickup date that is not in the past." });
+  }
+  if (!allowedTimeSlots.has(pickupTimeSlot)) return response.status(400).json({ message: "Choose one of the available pickup time slots." });
+
+  try {
+    const database = mongoClient.db();
+    const ownedRequestFilter = { $and: [operatorAssignmentFilter(request.authUser.id), { _id: new ObjectId(requestId) }] };
+    const record = await database.collection("collectionRequests").findOne(ownedRequestFilter, { projection: { status: 1, requestStatus: 1, collectionStatus: 1 } });
+    if (!record) return response.status(404).json({ message: "Assigned request not found." });
+    if (!["approved", "assigned", "scheduled", "pickup scheduled", "confirmed"].includes(requestStatus(record))) {
+      return response.status(409).json({ message: "This request cannot be scheduled in its current status. It must be approved and assigned first." });
+    }
+
+    const now = new Date();
+    const result = await database.collection("collectionRequests").updateOne({
+      $and: [ownedRequestFilter, operatorStatusFilter(["APPROVED", "ASSIGNED", "SCHEDULED", "PICKUP SCHEDULED", "CONFIRMED"])],
+    }, {
+      $set: {
+        status: "SCHEDULED",
+        scheduledDate: parsedDate,
+        scheduledTimeSlot: pickupTimeSlot,
+        scheduledAt: now,
+        scheduledBy: request.authUser.id,
+        updatedAt: now,
+      },
+    });
+    if (!result.matchedCount) return response.status(409).json({ message: "The request status changed. Refresh and try scheduling again." });
+    return response.json({ message: "Pickup schedule saved.", status: "SCHEDULED", scheduledDate: parsedDate.toISOString(), scheduledTimeSlot: pickupTimeSlot });
+  } catch (error) {
+    console.error("Failed to save operator pickup schedule.", error);
+    return response.status(503).json({ message: "The pickup schedule could not be saved right now." });
+  }
+});
+
+app.post("/api/operator/requests/:id/start", requireRole("operator"), async (request, response) => {
+  response.set("Cache-Control", "no-store");
+  const requestId = typeof request.params.id === "string" ? request.params.id : "";
+  if (!ObjectId.isValid(requestId)) return response.status(404).json({ message: "Assigned request not found." });
+
+  try {
+    const database = mongoClient.db();
+    const ownerFilter = { $and: [operatorAssignmentFilter(request.authUser.id), { _id: new ObjectId(requestId) }] };
+    const record = await database.collection("collectionRequests").findOne(ownerFilter, { projection: { status: 1, requestStatus: 1, collectionStatus: 1 } });
+    if (!record) return response.status(404).json({ message: "Assigned request not found." });
+    if (requestStatus(record) === "in progress" || requestStatus(record) === "collection started") {
+      return response.json({ message: "Collection is already in progress.", status: "IN_PROGRESS" });
+    }
+    if (!["scheduled", "pickup scheduled"].includes(requestStatus(record))) {
+      return response.status(409).json({ message: "Confirm a pickup schedule before starting collection." });
+    }
+
+    const startedAt = new Date();
+    const result = await database.collection("collectionRequests").updateOne({
+      $and: [ownerFilter, operatorStatusFilter(["SCHEDULED", "PICKUP SCHEDULED"])],
+    }, { $set: { status: "IN_PROGRESS", collectionStartedAt: startedAt, collectionStartedBy: request.authUser.id, updatedAt: startedAt } });
+    if (!result.matchedCount) return response.status(409).json({ message: "The request status changed. Refresh before starting collection." });
+    return response.json({ message: "Collection started. Customers can no longer cancel this request directly.", status: "IN_PROGRESS" });
+  } catch (error) {
+    console.error("Failed to start operator collection.", error);
+    return response.status(503).json({ message: "Collection could not be started right now." });
+  }
+});
+
+app.post(
+  "/api/operator/requests/:id/collection",
+  requireRole("operator"),
+  parseCollectionProofUpload,
+  async (request, response) => {
+    response.set("Cache-Control", "no-store");
+    const requestId = typeof request.params.id === "string" ? request.params.id : "";
+    if (!ObjectId.isValid(requestId)) return response.status(404).json({ message: "Assigned request not found." });
+    const proofFile = request.file ?? null;
+    let proofFileId = null;
+
+    try {
+      let payload;
+      try { payload = JSON.parse(request.body?.payload ?? ""); }
+      catch { return response.status(400).json({ message: "Collection details are invalid." }); }
+
+      const actualItems = payload?.items;
+      const collectionDateText = typeof payload?.collectionDate === "string" ? payload.collectionDate : "";
+      const collectionNotes = typeof payload?.collectionNotes === "string" ? payload.collectionNotes.trim() : "";
+      const collectionDate = /^\d{4}-\d{2}-\d{2}$/.test(collectionDateText)
+        ? new Date(`${collectionDateText}T00:00:00.000Z`)
+        : null;
+      if (!collectionDate || Number.isNaN(collectionDate.getTime()) || collectionDate.toISOString().slice(0, 10) !== collectionDateText || collectionDateText > dateKeyInDhaka()) {
+        return response.status(400).json({ message: "Choose a valid collection date that is not in the future." });
+      }
+      if (collectionNotes.length > 1000) return response.status(400).json({ message: "Collection notes must be 1,000 characters or fewer." });
+      if (!Array.isArray(actualItems) || actualItems.length < 1 || actualItems.length > 12) {
+        return response.status(400).json({ message: "Record an actual weight for each selected waste category." });
+      }
+      if (proofFile && !hasValidImageSignature(proofFile)) return response.status(400).json({ message: "Collection proof must be a valid JPEG, PNG, or WebP image." });
+
+      const database = mongoClient.db();
+      const ownerFilter = { $and: [operatorAssignmentFilter(request.authUser.id), { _id: new ObjectId(requestId) }] };
+      const record = await database.collection("collectionRequests").findOne(ownerFilter);
+      if (!record) return response.status(404).json({ message: "Assigned request not found." });
+      if (requestStatus(record) !== "in progress" && requestStatus(record) !== "collection started") {
+        return response.status(409).json({ message: "Start the scheduled collection before recording actual weights." });
+      }
+      const storedItems = Array.isArray(record.items) && record.items.length
+        ? record.items
+        : requestCategories(record).map((item) => ({ categoryId: item.categoryId, categoryName: item.name, estimatedWeightKg: item.estimatedWeightKg }));
+      if (!storedItems.length || storedItems.length !== actualItems.length) {
+        return response.status(400).json({ message: "Submitted weights must match every selected waste category." });
+      }
+
+      const weightsByIndex = new Map();
+      for (const submittedItem of actualItems) {
+        const itemIndex = submittedItem?.itemIndex;
+        const actualWeightKg = numericInput(submittedItem?.actualWeightKg);
+        if (!Number.isInteger(itemIndex) || itemIndex < 0 || itemIndex >= storedItems.length || weightsByIndex.has(itemIndex)) {
+          return response.status(400).json({ message: "A waste category reference is invalid or repeated." });
+        }
+        if (actualWeightKg === null || actualWeightKg < 0 || actualWeightKg > 10000) {
+          return response.status(400).json({ message: "Enter an actual weight from 0 to 10,000 kg for every category." });
+        }
+        const storedCategoryId = firstText(storedItems[itemIndex]?.categoryId?.toString?.());
+        const submittedCategoryId = typeof submittedItem.categoryId === "string" ? submittedItem.categoryId : "";
+        if (storedCategoryId && submittedCategoryId !== storedCategoryId) {
+          return response.status(400).json({ message: "A submitted category no longer matches the assigned request." });
+        }
+        weightsByIndex.set(itemIndex, actualWeightKg);
+      }
+      if (weightsByIndex.size !== storedItems.length) return response.status(400).json({ message: "Record an actual weight for every selected waste category." });
+
+      const collectedAt = new Date();
+      const updatedItems = storedItems.map((item, index) => ({ ...item, actualWeightKg: weightsByIndex.get(index), collectedAt }));
+      const actualTotalWeightKg = [...weightsByIndex.values()].reduce((total, weight) => total + weight, 0);
+
+      if (proofFile) {
+        const gridFsBucket = new GridFSBucket(database, { bucketName: "collectionProofImages" });
+        const uploadStream = gridFsBucket.openUploadStream(`${requestId}-collection-proof`, {
+          contentType: proofFile.mimetype,
+          metadata: { requestId, ownerId: request.authUser.id, purpose: "operator-collection-proof" },
+        });
+        proofFileId = uploadStream.id.toString();
+        await new Promise((resolve, reject) => {
+          uploadStream.once("error", reject);
+          uploadStream.once("finish", resolve);
+          Readable.from([proofFile.buffer]).pipe(uploadStream);
+        });
+      }
+
+      const result = await database.collection("collectionRequests").updateOne({
+        $and: [ownerFilter, operatorStatusFilter(["IN_PROGRESS", "COLLECTION STARTED"])],
+      }, {
+        $set: {
+          items: updatedItems,
+          actualTotalWeightKg,
+          collectionDate,
+          collectedAt,
+          collectionNotes,
+          collectionProofFileId: proofFileId,
+          collectedBy: request.authUser.id,
+          status: "COLLECTED",
+          updatedAt: collectedAt,
+        },
+      });
+      if (!result.matchedCount) {
+        if (proofFileId) await new GridFSBucket(database, { bucketName: "collectionProofImages" }).delete(new ObjectId(proofFileId));
+        return response.status(409).json({ message: "The request status changed before collection details were saved. Refresh and try again." });
+      }
+
+      return response.json({
+        message: "Collection details saved successfully.",
+        status: "COLLECTED",
+        actualTotalWeightKg,
+        collectionDate: collectionDate.toISOString(),
+        collectionProofFileId: proofFileId,
+      });
+    } catch (error) {
+      if (proofFileId) {
+        await new GridFSBucket(mongoClient.db(), { bucketName: "collectionProofImages" }).delete(new ObjectId(proofFileId)).catch(() => {});
+      }
+      console.error("Failed to save operator collection details.", error);
+      return response.status(503).json({ message: "Collection details could not be saved right now." });
+    }
+  },
+);
 
 app.get("/api/private/me", requireAuth, (request, response) => {
   response.set("Cache-Control", "no-store");
