@@ -557,16 +557,41 @@ const auth = betterAuth({
         defaultValue: "customer",
         input: true,
       },
+      isActive: {
+        type: "boolean",
+        required: false,
+        defaultValue: true,
+        input: false,
+      },
+      operatorCreatedBy: {
+        type: "string",
+        required: false,
+        input: false,
+      },
     },
   },
   databaseHooks: {
+    session: {
+      create: {
+        before: async (session) => {
+          const user = await mongoDatabase.collection("user").findOne(
+            { _id: session.userId },
+            { projection: { isActive: 1 } },
+          );
+          if (user?.isActive === false) return false;
+        },
+      },
+    },
     user: {
       create: {
         before: async (user) => {
           const selectedRole = typeof user.role === "string" ? user.role.toLowerCase() : "customer";
-          if (!["customer", "operator"].includes(selectedRole)) return false;
+          const adminCreatedOperator = selectedRole === "operator"
+            && typeof user.operatorCreatedBy === "string"
+            && user.operatorCreatedBy.trim().length > 0;
+          if (selectedRole !== "customer" && !adminCreatedOperator) return false;
           if (!isAllowedProfileImage(user.image)) return false;
-          return { data: { ...user, role: selectedRole } };
+          return { data: { ...user, role: selectedRole, isActive: true } };
         },
       },
       update: {
@@ -646,6 +671,13 @@ async function requireAuth(request, response, next) {
     ) {
       return response.status(403).json({ message: "This account has no permitted platform role." });
     }
+
+    const account = await mongoDatabase.collection("user").findOne(
+      { _id: payload.sub },
+      { projection: { isActive: 1 } },
+    );
+    if (!account) return response.status(401).json({ message: "This account is no longer available." });
+    if (account.isActive === false) return response.status(403).json({ message: "This account has been deactivated. Contact an Admin for access." });
 
     request.authUser = {
       id: payload.sub,
@@ -810,6 +842,212 @@ async function saveCategoryImage(request, file) {
   const origin = new URL(betterAuthUrl).origin;
   return { id: upload.id, url: `${origin}/api/category-images/${upload.id}` };
 }
+
+function operatorCollectionStats(records) {
+  const stats = { totalAssignedRequests: records.length, newAssignedRequests: 0, scheduledPickups: 0, collectedRequests: 0, completedRequests: 0, totalCollectedWasteKg: 0, totalRecycledWasteKg: 0 };
+  for (const record of records) {
+    const status = requestStatus(record);
+    if (["assigned", "approved", "new", "new assigned", "assigned to operator"].includes(status)) stats.newAssignedRequests += 1;
+    if (["scheduled", "pickup scheduled", "confirmed"].includes(status)) stats.scheduledPickups += 1;
+    if (["collected", "picked up", "awaiting payment"].includes(status)) stats.collectedRequests += 1;
+    if (["completed", "done"].includes(status)) stats.completedRequests += 1;
+    const items = requestCategories(record);
+    const actualWeights = items.map((item) => optionalAmount(item.actualWeightKg)).filter((weight) => weight !== null);
+    stats.totalCollectedWasteKg += actualWeights.length
+      ? actualWeights.reduce((total, weight) => total + weight, 0)
+      : optionalAmount(record.actualTotalWeightKg, record.totalWeightKg, record.collectedWeightKg, record.actualWeightKg) ?? 0;
+    for (const item of items) stats.totalRecycledWasteKg += optionalAmount(item.recycling?.recyclableWeightKg, item.recycling?.recycledWeightKg) ?? 0;
+  }
+  stats.totalCollectedWasteKg = Math.round(stats.totalCollectedWasteKg * 100) / 100;
+  stats.totalRecycledWasteKg = Math.round(stats.totalRecycledWasteKg * 100) / 100;
+  return stats;
+}
+
+function toAdminOperatorRequest(record) {
+  const pickup = record.pickup && typeof record.pickup === "object" ? record.pickup : {};
+  const items = requestCategories(record);
+  const actualWeights = items.map((item) => optionalAmount(item.actualWeightKg)).filter((weight) => weight !== null);
+  return {
+    id: String(record._id),
+    requestNumber: firstText(record.requestNumber, record.referenceNumber, record.trackingId) || String(record._id),
+    status: firstText(record.status, record.requestStatus, record.collectionStatus) || "Unknown",
+    pickupAddress: firstText(pickup.address, record.pickupAddress, record.address),
+    pickupArea: firstText(pickup.area, pickup.city, pickup.serviceAreaName, record.serviceAreaName),
+    preferredDate: requestDate(record.scheduledDate ?? record.pickupDate ?? record.preferredDate ?? pickup.preferredDate),
+    categories: items.map((item) => item.name),
+    estimatedWeightKg: items.reduce((total, item) => total + (optionalAmount(item.estimatedWeightKg) ?? 0), 0),
+    actualWeightKg: actualWeights.length
+      ? actualWeights.reduce((total, weight) => total + weight, 0)
+      : optionalAmount(record.actualTotalWeightKg, record.totalWeightKg, record.collectedWeightKg, record.actualWeightKg),
+    updatedAt: requestDate(record.updatedAt ?? record.createdAt),
+  };
+}
+
+function toAdminOperator(operator, stats = null) {
+  return {
+    id: String(operator._id),
+    name: firstText(operator.name, operator.fullName),
+    email: firstText(operator.email),
+    phoneNumber: firstText(operator.phoneNumber),
+    image: typeof operator.image === "string" ? operator.image : null,
+    isActive: operator.isActive !== false,
+    createdAt: requestDate(operator.createdAt),
+    updatedAt: requestDate(operator.updatedAt),
+    ...(stats ? { stats } : {}),
+  };
+}
+
+app.get("/api/admin/operators", requireRole("admin"), async (_request, response) => {
+  response.set("Cache-Control", "no-store");
+  try {
+    const operators = await mongoDatabase.collection("user").find({ role: { $regex: /^operator$/i } })
+      .project({ name: 1, fullName: 1, email: 1, phoneNumber: 1, image: 1, isActive: 1, createdAt: 1, updatedAt: 1 })
+      .sort({ name: 1, email: 1 })
+      .toArray();
+    const results = await Promise.all(operators.map(async (operator) => {
+      const requests = await mongoDatabase.collection("collectionRequests")
+        .find(operatorAssignmentFilter(String(operator._id)))
+        .project({ status: 1, requestStatus: 1, collectionStatus: 1, items: 1, actualTotalWeightKg: 1, totalWeightKg: 1, collectedWeightKg: 1, actualWeightKg: 1 })
+        .toArray();
+      return toAdminOperator(operator, operatorCollectionStats(requests));
+    }));
+    return response.json({ operators: results });
+  } catch (error) {
+    console.error("Failed to load Admin Operators.", error);
+    return response.status(503).json({ message: "Operator accounts are temporarily unavailable." });
+  }
+});
+
+app.get("/api/admin/operators/:id", requireRole("admin"), async (request, response) => {
+  const operatorId = typeof request.params.id === "string" ? request.params.id : "";
+  if (!operatorId) return response.status(404).json({ message: "Operator not found." });
+  try {
+    const operator = await mongoDatabase.collection("user").findOne({ _id: operatorId, role: { $regex: /^operator$/i } }, {
+      projection: { name: 1, fullName: 1, email: 1, phoneNumber: 1, image: 1, isActive: 1, createdAt: 1, updatedAt: 1 },
+    });
+    if (!operator) return response.status(404).json({ message: "Operator not found." });
+    const requests = await mongoDatabase.collection("collectionRequests")
+      .find(operatorAssignmentFilter(operatorId))
+      .project({ requestNumber: 1, referenceNumber: 1, trackingId: 1, status: 1, requestStatus: 1, collectionStatus: 1, items: 1, pickup: 1, pickupAddress: 1, address: 1, serviceAreaName: 1, preferredDate: 1, pickupDate: 1, scheduledDate: 1, updatedAt: 1, createdAt: 1, actualTotalWeightKg: 1, totalWeightKg: 1, collectedWeightKg: 1, actualWeightKg: 1 })
+      .sort({ updatedAt: -1, createdAt: -1 })
+      .toArray();
+    return response.json({ operator: toAdminOperator(operator, operatorCollectionStats(requests)), requests: requests.map(toAdminOperatorRequest) });
+  } catch (error) {
+    console.error("Failed to load Admin Operator details.", error);
+    return response.status(503).json({ message: "Operator details are temporarily unavailable." });
+  }
+});
+
+app.post("/api/admin/operators", requireRole("admin"), async (request, response) => {
+  const name = typeof request.body?.fullName === "string" ? request.body.fullName.trim() : "";
+  const email = typeof request.body?.email === "string" ? request.body.email.trim().toLowerCase() : "";
+  const phoneNumber = typeof request.body?.phoneNumber === "string" ? request.body.phoneNumber.trim() : "";
+  const temporaryPassword = typeof request.body?.temporaryPassword === "string" ? request.body.temporaryPassword : "";
+  if (name.length < 2 || name.length > 80) return response.status(400).json({ message: "Full name must be 2 to 80 characters." });
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) return response.status(400).json({ message: "Enter a valid email address." });
+  if (!/^\+?[0-9][0-9\s()-]{6,18}$/.test(phoneNumber)) return response.status(400).json({ message: "Enter a valid phone number." });
+  if (temporaryPassword.length < 8 || temporaryPassword.length > 128) return response.status(400).json({ message: "Temporary password must be 8 to 128 characters." });
+  let createdOperatorId = "";
+  try {
+    const users = mongoDatabase.collection("user");
+    if (await users.findOne({ email }, { projection: { _id: 1 } })) return response.status(409).json({ message: "An account with this email already exists." });
+    const authContext = await auth.$context;
+    const hashedPassword = await authContext.password.hash(temporaryPassword);
+    const createdOperator = await authContext.internalAdapter.createUser({
+      name,
+      email,
+      emailVerified: false,
+      phoneNumber,
+      role: "operator",
+      isActive: true,
+      operatorCreatedBy: request.authUser.id,
+      image: null,
+    }, { method: "admin" });
+    if (!createdOperator) return response.status(500).json({ message: "The Operator account could not be created." });
+    createdOperatorId = String(createdOperator.id);
+    await authContext.internalAdapter.linkAccount({
+      userId: createdOperator.id,
+      providerId: "credential",
+      accountId: createdOperator.id,
+      password: hashedPassword,
+    });
+    return response.status(201).json({ message: "Operator account created. Share the temporary password securely.", operator: toAdminOperator(createdOperator) });
+  } catch (error) {
+    if (createdOperatorId) {
+      await mongoDatabase.collection("account").deleteMany({ userId: createdOperatorId }).catch(() => {});
+      await mongoDatabase.collection("user").deleteOne({ _id: createdOperatorId }).catch(() => {});
+    }
+    console.error("Failed to create an Admin Operator account.", error);
+    return response.status(503).json({ message: "Operator account creation failed. Check that the email is unused and try again." });
+  }
+});
+
+app.put("/api/admin/operators/:id", requireRole("admin"), async (request, response) => {
+  const operatorId = typeof request.params.id === "string" ? request.params.id : "";
+  const name = typeof request.body?.fullName === "string" ? request.body.fullName.trim() : "";
+  const email = typeof request.body?.email === "string" ? request.body.email.trim().toLowerCase() : "";
+  const phoneNumber = typeof request.body?.phoneNumber === "string" ? request.body.phoneNumber.trim() : "";
+  if (name.length < 2 || name.length > 80) return response.status(400).json({ message: "Full name must be 2 to 80 characters." });
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) return response.status(400).json({ message: "Enter a valid email address." });
+  if (!/^\+?[0-9][0-9\s()-]{6,18}$/.test(phoneNumber)) return response.status(400).json({ message: "Enter a valid phone number." });
+  try {
+    const users = mongoDatabase.collection("user");
+    const operator = await users.findOne({ _id: operatorId, role: { $regex: /^operator$/i } });
+    if (!operator) return response.status(404).json({ message: "Operator not found." });
+    if (email !== firstText(operator.email).toLowerCase() && await users.findOne({ email, _id: { $ne: operatorId } }, { projection: { _id: 1 } })) {
+      return response.status(409).json({ message: "Another account already uses this email." });
+    }
+    const emailChanged = email !== firstText(operator.email).toLowerCase();
+    await users.updateOne({ _id: operatorId }, { $set: { name, email, phoneNumber, ...(emailChanged ? { emailVerified: false } : {}), updatedAt: new Date() } });
+    const updated = await users.findOne({ _id: operatorId });
+    return response.json({ message: "Operator information updated.", operator: toAdminOperator(updated) });
+  } catch (error) {
+    console.error("Failed to update an Admin Operator account.", error);
+    return response.status(503).json({ message: "Operator information could not be updated." });
+  }
+});
+
+app.patch("/api/admin/operators/:id/status", requireRole("admin"), async (request, response) => {
+  const operatorId = typeof request.params.id === "string" ? request.params.id : "";
+  if (typeof request.body?.isActive !== "boolean") return response.status(400).json({ message: "Choose whether the Operator account is active." });
+  try {
+    const result = await mongoDatabase.collection("user").updateOne(
+      { _id: operatorId, role: { $regex: /^operator$/i } },
+      { $set: { isActive: request.body.isActive, updatedAt: new Date() } },
+    );
+    if (!result.matchedCount) return response.status(404).json({ message: "Operator not found." });
+    const operator = await mongoDatabase.collection("user").findOne({ _id: operatorId });
+    return response.json({ message: `Operator account ${request.body.isActive ? "activated" : "deactivated"}.`, operator: toAdminOperator(operator) });
+  } catch (error) {
+    console.error("Failed to change Admin Operator account status.", error);
+    return response.status(503).json({ message: "Operator account status could not be changed." });
+  }
+});
+
+app.delete("/api/admin/operators/:id", requireRole("admin"), async (request, response) => {
+  const operatorId = typeof request.params.id === "string" ? request.params.id : "";
+  if (!operatorId) return response.status(404).json({ message: "Operator not found." });
+  try {
+    const users = mongoDatabase.collection("user");
+    const operator = await users.findOne({ _id: operatorId, role: { $regex: /^operator$/i } });
+    if (!operator) return response.status(404).json({ message: "Operator not found." });
+    const hasCollectionRecords = await mongoDatabase.collection("collectionRequests").findOne(operatorAssignmentFilter(operatorId), { projection: { _id: 1 } });
+    if (hasCollectionRecords) {
+      await users.updateOne({ _id: operatorId }, { $set: { isActive: false, updatedAt: new Date() } });
+      return response.json({ message: "This Operator has collection records, so the account was deactivated instead of deleted.", deactivated: true });
+    }
+    await Promise.all([
+      mongoDatabase.collection("session").deleteMany({ userId: operatorId }),
+      mongoDatabase.collection("account").deleteMany({ userId: operatorId }),
+      mongoDatabase.collection("verification").deleteMany({ $or: [{ identifier: operator.email }, { value: operatorId }] }),
+    ]);
+    await users.deleteOne({ _id: operatorId });
+    return response.json({ message: "Unused Operator account deleted.", deactivated: false });
+  } catch (error) {
+    console.error("Failed to delete or deactivate an Admin Operator account.", error);
+    return response.status(503).json({ message: "Operator account could not be removed." });
+  }
+});
 
 app.get("/api/admin/categories", requireRole("admin"), async (_request, response) => {
   response.set("Cache-Control", "no-store");
