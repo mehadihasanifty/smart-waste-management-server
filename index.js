@@ -2647,18 +2647,26 @@ app.get("/api/admin/dashboard/overview", requireRole("admin"), async (_request, 
 app.get("/api/admin/requests", requireRole("admin"), async (request, response) => {
   response.set("Cache-Control", "no-store");
   try {
-    const records = await mongoDatabase.collection("collectionRequests")
-      .find({})
-      .project({ requestNumber: 1, referenceNumber: 1, trackingId: 1, status: 1, requestStatus: 1, collectionStatus: 1, paymentStatus: 1, payment: 1, processingStatus: 1, updatedAt: 1, createdAt: 1 })
-      .sort({ updatedAt: -1, createdAt: -1 })
-      .limit(100)
-      .toArray();
+    const [records, users] = await Promise.all([
+      mongoDatabase.collection("collectionRequests").find({}).sort({ updatedAt: -1, createdAt: -1 }).toArray(),
+      mongoDatabase.collection("user").find({}).project({ name: 1, email: 1, phoneNumber: 1, role: 1, isActive: 1 }).toArray(),
+    ]);
+    const usersById = new Map(users.map((user) => [String(user._id), user]));
     return response.json({ requests: records.map((record) => ({
       id: String(record._id),
       requestNumber: firstText(record.requestNumber, record.referenceNumber, record.trackingId) || String(record._id),
       status: firstText(record.status, record.requestStatus, record.collectionStatus) || "Unknown",
       paymentStatus: firstText(record.paymentStatus, record.payment?.status) || "UNPAID",
       processingStatus: firstText(record.processingStatus) || "PENDING",
+      customerName: firstText(record.customer?.name, record.customerName, record.customerFullName, usersById.get(firstText(record.customerId, record.userId, record.customer_id, record.customer?.userId, record.customer?.id))?.name) || "Customer",
+      customerEmail: firstText(record.customer?.email, record.customerEmail, usersById.get(firstText(record.customerId, record.userId, record.customer_id, record.customer?.userId, record.customer?.id))?.email),
+      categories: requestCategories(record).map((item) => item.name),
+      pickupAddress: firstText(record.pickup?.address, record.pickupAddress, record.address),
+      pickupArea: firstText(record.pickup?.serviceAreaName, record.pickup?.city, record.serviceAreaName),
+      preferredDate: requestDate(record.scheduledDate ?? record.pickupDate ?? record.preferredDate ?? record.pickup?.preferredDate),
+      estimatedFee: optionalAmount(record.estimatedTotalFee, record.estimatedFee, record.estimatedCollectionFee),
+      finalFee: optionalAmount(record.finalCollectionFee, record.finalFee, record.collectionFee, record.totalFee, record.finalAmount),
+      rejectionReason: firstText(record.rejectionReason),
       updatedAt: requestDate(record.updatedAt ?? record.createdAt),
     })) });
   } catch (error) {
@@ -2674,16 +2682,72 @@ app.get("/api/admin/requests/:id", requireRole("admin"), async (request, respons
   try {
     const record = await mongoDatabase.collection("collectionRequests").findOne({ _id: new ObjectId(requestId) });
     if (!record) return response.status(404).json({ message: "Collection request not found." });
+    const customerId = firstText(record.customerId, record.userId, record.customer_id, record.customer?.userId, record.customer?.id, record.customer?._id?.toString?.());
+    const embeddedOperator = record.operator ?? record.assignedOperator ?? record.operatorInfo ?? {};
+    const operatorId = firstText(record.operatorId, record.assignedOperatorId, embeddedOperator.userId, embeddedOperator.id, embeddedOperator._id?.toString?.());
+    const lookupIds = [...new Set([customerId, operatorId].filter(Boolean))];
+    const lookupObjectIds = lookupIds.filter(ObjectId.isValid).map((id) => new ObjectId(id));
+    const linkedUsers = lookupIds.length ? await mongoDatabase.collection("user").find({ _id: { $in: [...lookupIds, ...lookupObjectIds] } })
+      .project({ name: 1, email: 1, phoneNumber: 1, role: 1, isActive: 1 }).toArray() : [];
+    const usersById = new Map(linkedUsers.map((user) => [String(user._id), user]));
+    const customer = usersById.get(customerId);
+    const operator = usersById.get(operatorId);
+    const pickup = record.pickup && typeof record.pickup === "object" ? record.pickup : {};
     return response.json({ request: {
       id: String(record._id),
       requestNumber: firstText(record.requestNumber, record.referenceNumber, record.trackingId) || String(record._id),
       status: firstText(record.status, record.requestStatus, record.collectionStatus) || "Unknown",
       paymentStatus: firstText(record.paymentStatus, record.payment?.status) || "UNPAID",
       processingStatus: firstText(record.processingStatus) || "PENDING",
+      customer: {
+        id: customerId,
+        name: firstText(record.customer?.name, record.customerName, record.customerFullName, customer?.name) || "Customer",
+        email: firstText(record.customer?.email, record.customerEmail, customer?.email),
+        phoneNumber: firstText(record.customer?.phoneNumber, record.customerPhoneNumber, customer?.phoneNumber),
+      },
+      pickup: {
+        address: firstText(pickup.address, record.pickupAddress, record.address),
+        area: firstText(pickup.serviceAreaName, pickup.city, record.serviceAreaName),
+        preferredDate: requestDate(record.preferredDate ?? pickup.preferredDate ?? record.pickupDate),
+        scheduledDate: requestDate(record.scheduledDate ?? pickup.scheduledDate),
+        preferredTimeSlot: firstText(record.scheduledTimeSlot, pickup.scheduledTimeSlot, pickup.preferredTimeSlot),
+        instructions: firstText(pickup.additionalInstructions, pickup.instructions, record.additionalInstructions),
+      },
+      operator: operatorId ? {
+        id: operatorId,
+        name: firstText(embeddedOperator.name, embeddedOperator.fullName, embeddedOperator.displayName, record.operatorName, record.assignedOperatorName, operator?.name) || "Operator",
+        email: firstText(embeddedOperator.email, record.operatorEmail, operator?.email),
+        phoneNumber: firstText(embeddedOperator.phoneNumber, embeddedOperator.phone, record.operatorPhoneNumber, operator?.phoneNumber),
+        isActive: operator?.isActive !== false,
+      } : null,
+      estimatedFee: optionalAmount(record.estimatedTotalFee, record.estimatedFee, record.estimatedCollectionFee),
+      estimatedFeeByCurrency: record.estimatedTotalFeeByCurrency ?? null,
+      finalFee: optionalAmount(record.finalCollectionFee, record.finalFee, record.collectionFee, record.totalFee, record.finalAmount),
+      finalFeeCurrency: firstText(record.finalCollectionFeeCurrency, record.currency, record.paymentCurrency) || null,
+      actualTotalWeightKg: optionalAmount(record.actualTotalWeightKg, record.totalWeightKg, record.collectedWeightKg, record.actualWeightKg),
+      collectionNotes: firstText(record.collectionNotes, record.operatorNotes, record.notes),
+      rejectionReason: firstText(record.rejectionReason),
+      requestedAt: requestDate(record.requestedAt ?? record.createdAt),
+      approvedAt: requestDate(record.approvedAt),
+      scheduledAt: requestDate(record.scheduledAt ?? record.scheduledDate),
+      collectionStartedAt: requestDate(record.collectionStartedAt ?? record.pickedUpAt),
+      collectedAt: requestDate(record.collectedAt ?? record.collectionDate),
+      completedAt: requestDate(record.completedAt),
+      payment: {
+        transactionId: firstText(record.transactionId, record.transaction_id, record.txnId, record.tran_id, record.payment?.transactionId),
+        method: firstText(record.paymentMethod, record.payment_method, record.payment?.method),
+        amount: optionalAmount(record.amountPaid, record.paidAmount, record.paymentAmount, record.payment?.amount),
+        date: requestDate(record.paidAt ?? record.paymentDate ?? record.payment?.paidAt ?? record.payment?.createdAt),
+      },
       categories: requestCategories(record).map((item, itemIndex) => ({
         itemIndex,
+        categoryId: item.categoryId,
         categoryName: item.name,
+        estimatedWeightKg: optionalAmount(item.estimatedWeightKg),
         actualWeightKg: optionalAmount(item.actualWeightKg),
+        unitPricePerKg: optionalAmount(item.unitPricePerKg),
+        estimatedFee: optionalAmount(item.estimatedFee),
+        finalFee: optionalAmount(item.finalFee),
         recycling: item.recycling,
         processingStatus: firstText(item.recycling?.processingStatus) || "PENDING",
       })),
@@ -2691,6 +2755,180 @@ app.get("/api/admin/requests/:id", requireRole("admin"), async (request, respons
   } catch (error) {
     console.error("Failed to load Admin request recycling details.", error);
     return response.status(503).json({ message: "Request details are temporarily unavailable." });
+  }
+});
+
+function requestCollectionHasStarted(record) {
+  const status = requestStatus(record);
+  if (["in progress", "collection started", "picked up", "collected", "awaiting payment", "completed", "done"].includes(status)) return true;
+  if (record.collectionStartedAt || record.pickedUpAt || record.collectedAt || record.collectionDate || record.completedAt) return true;
+  return requestCategories(record).some((item) => optionalAmount(item.actualWeightKg) !== null);
+}
+
+function requestRawStatusFilter(record) {
+  if (record.status !== undefined) return { status: record.status };
+  if (record.requestStatus !== undefined) return { requestStatus: record.requestStatus };
+  if (record.collectionStatus !== undefined) return { collectionStatus: record.collectionStatus };
+  return { status: { $exists: false }, requestStatus: { $exists: false }, collectionStatus: { $exists: false } };
+}
+
+async function insertInAppNotifications(notifications) {
+  const rows = notifications.filter((item) => typeof item.userId === "string" && item.userId.length > 0);
+  if (!rows.length) return true;
+  const now = new Date();
+  await mongoDatabase.collection("notifications").insertMany(rows.map((item) => ({ ...item, isRead: false, readAt: null, createdAt: now })));
+  return true;
+}
+
+app.get("/api/notifications", requireAuth, async (request, response) => {
+  response.set("Cache-Control", "no-store");
+  try {
+    const notifications = await mongoDatabase.collection("notifications").find({ userId: request.authUser.id })
+      .sort({ createdAt: -1 })
+      .limit(30)
+      .toArray();
+    return response.json({ notifications: notifications.map((item) => ({
+      id: String(item._id),
+      type: firstText(item.type),
+      title: firstText(item.title),
+      message: firstText(item.message),
+      href: firstText(item.href),
+      requestNumber: firstText(item.requestNumber),
+      isRead: item.isRead === true,
+      createdAt: requestDate(item.createdAt),
+    })) });
+  } catch (error) {
+    console.error("Failed to load account notifications.", error);
+    return response.status(503).json({ message: "Notifications are temporarily unavailable." });
+  }
+});
+
+app.patch("/api/notifications/:id/read", requireAuth, async (request, response) => {
+  const notificationId = typeof request.params.id === "string" ? request.params.id : "";
+  if (!ObjectId.isValid(notificationId)) return response.status(404).json({ message: "Notification not found." });
+  try {
+    const result = await mongoDatabase.collection("notifications").updateOne(
+      { _id: new ObjectId(notificationId), userId: request.authUser.id },
+      { $set: { isRead: true, readAt: new Date() } },
+    );
+    if (!result.matchedCount) return response.status(404).json({ message: "Notification not found." });
+    return response.json({ message: "Notification marked as read." });
+  } catch (error) {
+    console.error("Failed to mark an account notification as read.", error);
+    return response.status(503).json({ message: "The notification could not be updated." });
+  }
+});
+
+app.patch("/api/admin/requests/:id/approve", requireRole("admin"), async (request, response) => {
+  const requestId = typeof request.params.id === "string" ? request.params.id : "";
+  const operatorId = typeof request.body?.operatorId === "string" ? request.body.operatorId.trim() : "";
+  if (!ObjectId.isValid(requestId)) return response.status(404).json({ message: "Collection request not found." });
+  if (!operatorId) return response.status(400).json({ message: "Select an active Operator to approve this request." });
+  try {
+    const [record, operator] = await Promise.all([
+      mongoDatabase.collection("collectionRequests").findOne({ _id: new ObjectId(requestId) }),
+      mongoDatabase.collection("user").findOne({ _id: operatorId, role: { $regex: /^operator$/i }, isActive: { $ne: false } }, { projection: { name: 1, email: 1, phoneNumber: 1, isActive: 1 } }),
+    ]);
+    if (!record) return response.status(404).json({ message: "Collection request not found." });
+    if (!operator) return response.status(400).json({ message: "Choose an active Operator account." });
+    if (requestCollectionHasStarted(record)) return response.status(409).json({ message: "This request can no longer be approved because collection has started." });
+    if (!["requested", "pending", "awaiting approval", "pending approval"].includes(requestStatus(record))) {
+      return response.status(409).json({ message: "Only a new Customer request can be approved. Use reassignment for an already approved request." });
+    }
+    const now = new Date();
+    const operatorData = { id: String(operator._id), name: firstText(operator.name), email: firstText(operator.email), phoneNumber: firstText(operator.phoneNumber) };
+    const customerId = firstText(record.customerId, record.userId, record.customer_id, record.customer?.userId, record.customer?.id, record.customer?._id?.toString?.());
+    const result = await mongoDatabase.collection("collectionRequests").updateOne(
+      { _id: record._id, ...requestRawStatusFilter(record) },
+      { $set: { status: "APPROVED", operatorId: operatorData.id, assignedOperatorId: operatorData.id, assignedOperator: operatorData, approvedBy: request.authUser.id, approvedAt: now, assignedAt: now, updatedAt: now }, $unset: { rejectionReason: "", rejectedAt: "", rejectedBy: "" } },
+    );
+    if (!result.matchedCount) return response.status(409).json({ message: "The request changed while you were reviewing it. Refresh and try again." });
+    const requestNumber = firstText(record.requestNumber, record.referenceNumber, record.trackingId) || String(record._id);
+    let notificationsSaved = true;
+    try {
+      await insertInAppNotifications([
+        { userId: customerId, recipientRole: "customer", type: "REQUEST_APPROVED", title: "Pickup request approved", message: `Your request ${requestNumber} was approved and an Operator has been assigned.`, requestId: String(record._id), requestNumber, href: `/dashboard/requests/${record._id}` },
+        { userId: operatorData.id, recipientRole: "operator", type: "REQUEST_ASSIGNED", title: "New collection assigned", message: `Request ${requestNumber} has been approved and assigned to you.`, requestId: String(record._id), requestNumber, href: `/operator/requests/${record._id}` },
+      ]);
+    } catch (notificationError) {
+      notificationsSaved = false;
+      console.error("Request approved, but notification records could not be saved.", notificationError);
+    }
+    return response.json({ message: notificationsSaved ? "Request approved, assigned, and notifications saved." : "Request approved and assigned, but notifications could not be saved. Try again later.", status: "APPROVED", notificationsSaved });
+  } catch (error) {
+    console.error("Failed to approve and assign a collection request.", error);
+    return response.status(503).json({ message: "The request could not be approved right now." });
+  }
+});
+
+app.patch("/api/admin/requests/:id/assign", requireRole("admin"), async (request, response) => {
+  const requestId = typeof request.params.id === "string" ? request.params.id : "";
+  const operatorId = typeof request.body?.operatorId === "string" ? request.body.operatorId.trim() : "";
+  if (!ObjectId.isValid(requestId)) return response.status(404).json({ message: "Collection request not found." });
+  if (!operatorId) return response.status(400).json({ message: "Select an active Operator." });
+  try {
+    const [record, operator] = await Promise.all([
+      mongoDatabase.collection("collectionRequests").findOne({ _id: new ObjectId(requestId) }),
+      mongoDatabase.collection("user").findOne({ _id: operatorId, role: { $regex: /^operator$/i }, isActive: { $ne: false } }, { projection: { name: 1, email: 1, phoneNumber: 1 } }),
+    ]);
+    if (!record) return response.status(404).json({ message: "Collection request not found." });
+    if (!operator) return response.status(400).json({ message: "Choose an active Operator account." });
+    if (requestCollectionHasStarted(record)) return response.status(409).json({ message: "Operator reassignment is locked after collection starts." });
+    if (["rejected", "cancelled", "canceled", "completed", "done"].includes(requestStatus(record))) return response.status(409).json({ message: "This request is closed and cannot be reassigned." });
+    const oldOperatorId = firstText(record.operatorId, record.assignedOperatorId, record.assignedOperator?.id, record.operator?.id, record.operator?.userId);
+    if (oldOperatorId === operatorId) return response.status(409).json({ message: "This Operator is already assigned to the request." });
+    const now = new Date();
+    const operatorData = { id: String(operator._id), name: firstText(operator.name), email: firstText(operator.email), phoneNumber: firstText(operator.phoneNumber) };
+    const result = await mongoDatabase.collection("collectionRequests").updateOne(
+      { _id: record._id, ...requestRawStatusFilter(record) },
+      { $set: { operatorId: operatorData.id, assignedOperatorId: operatorData.id, assignedOperator: operatorData, assignedAt: now, assignedBy: request.authUser.id, updatedAt: now } },
+    );
+    if (!result.matchedCount) return response.status(409).json({ message: "The request changed while it was being reassigned. Refresh and try again." });
+    const requestNumber = firstText(record.requestNumber, record.referenceNumber, record.trackingId) || String(record._id);
+    const customerId = firstText(record.customerId, record.userId, record.customer_id, record.customer?.userId, record.customer?.id, record.customer?._id?.toString?.());
+    const notifications = [
+      { userId: operatorData.id, recipientRole: "operator", type: "REQUEST_ASSIGNED", title: "Collection request assigned", message: `Request ${requestNumber} has been assigned to you.`, requestId: String(record._id), requestNumber, href: `/operator/requests/${record._id}` },
+      { userId: customerId, recipientRole: "customer", type: "OPERATOR_REASSIGNED", title: "Your pickup Operator was updated", message: `An Operator has been assigned or updated for request ${requestNumber}.`, requestId: String(record._id), requestNumber, href: `/dashboard/requests/${record._id}` },
+    ];
+    if (oldOperatorId && oldOperatorId !== operatorData.id) notifications.push({ userId: oldOperatorId, recipientRole: "operator", type: "REQUEST_UNASSIGNED", title: "Collection assignment updated", message: `Request ${requestNumber} has been reassigned to another Operator.`, requestId: String(record._id), requestNumber, href: "/operator/requests" });
+    let notificationsSaved = true;
+    try { await insertInAppNotifications(notifications); }
+    catch (notificationError) { notificationsSaved = false; console.error("Operator reassigned, but notification records could not be saved.", notificationError); }
+    return response.json({ message: notificationsSaved ? "Operator reassigned and notifications saved." : "Operator reassigned, but notifications could not be saved.", status: firstText(record.status, record.requestStatus, record.collectionStatus), notificationsSaved });
+  } catch (error) {
+    console.error("Failed to reassign a collection request.", error);
+    return response.status(503).json({ message: "The Operator could not be reassigned right now." });
+  }
+});
+
+app.patch("/api/admin/requests/:id/reject", requireRole("admin"), async (request, response) => {
+  const requestId = typeof request.params.id === "string" ? request.params.id : "";
+  const reason = typeof request.body?.reason === "string" ? request.body.reason.trim() : "";
+  if (!ObjectId.isValid(requestId)) return response.status(404).json({ message: "Collection request not found." });
+  if (reason.length < 5 || reason.length > 500) return response.status(400).json({ message: "Enter a rejection reason between 5 and 500 characters." });
+  try {
+    const record = await mongoDatabase.collection("collectionRequests").findOne({ _id: new ObjectId(requestId) });
+    if (!record) return response.status(404).json({ message: "Collection request not found." });
+    if (requestCollectionHasStarted(record)) return response.status(409).json({ message: "This request cannot be rejected after collection starts." });
+    if (["rejected", "cancelled", "canceled", "completed", "done"].includes(requestStatus(record))) return response.status(409).json({ message: "This request has already been closed." });
+    const now = new Date();
+    const result = await mongoDatabase.collection("collectionRequests").updateOne(
+      { _id: record._id, ...requestRawStatusFilter(record) },
+      { $set: { status: "REJECTED", rejectionReason: reason, rejectedBy: request.authUser.id, rejectedAt: now, updatedAt: now } },
+    );
+    if (!result.matchedCount) return response.status(409).json({ message: "The request changed while it was being reviewed. Refresh and try again." });
+    const requestNumber = firstText(record.requestNumber, record.referenceNumber, record.trackingId) || String(record._id);
+    const customerId = firstText(record.customerId, record.userId, record.customer_id, record.customer?.userId, record.customer?.id, record.customer?._id?.toString?.());
+    const oldOperatorId = firstText(record.operatorId, record.assignedOperatorId, record.assignedOperator?.id, record.operator?.id, record.operator?.userId);
+    const notifications = [{ userId: customerId, recipientRole: "customer", type: "REQUEST_REJECTED", title: "Pickup request update", message: `Request ${requestNumber} was declined. Reason: ${reason}`, requestId: String(record._id), requestNumber, href: `/dashboard/requests/${record._id}` }];
+    if (oldOperatorId) notifications.push({ userId: oldOperatorId, recipientRole: "operator", type: "REQUEST_REJECTED", title: "Collection assignment closed", message: `Request ${requestNumber} was rejected by an Admin.`, requestId: String(record._id), requestNumber, href: "/operator/requests" });
+    let notificationsSaved = true;
+    try { await insertInAppNotifications(notifications); }
+    catch (notificationError) { notificationsSaved = false; console.error("Request rejected, but notification records could not be saved.", notificationError); }
+    return response.json({ message: notificationsSaved ? "Request rejected and Customer notification saved." : "Request rejected, but notification could not be saved.", status: "REJECTED", notificationsSaved });
+  } catch (error) {
+    console.error("Failed to reject a collection request.", error);
+    return response.status(503).json({ message: "The request could not be rejected right now." });
   }
 });
 
