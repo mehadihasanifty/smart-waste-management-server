@@ -35,6 +35,14 @@ const activeServiceAreaFilter = {
   ],
 };
 
+const activeRecyclingCenterFilter = {
+  $or: [
+    { isActive: true },
+    { isActive: { $exists: false }, active: true },
+    { isActive: { $exists: false }, active: { $exists: false }, status: { $regex: /^active$/i } },
+  ],
+};
+
 function firstText(...values) {
   return values.find((value) => typeof value === "string" && value.trim())?.trim() ?? "";
 }
@@ -108,6 +116,11 @@ function requestStatus(request) {
   return firstText(request.status, request.requestStatus, request.collectionStatus)
     .toLowerCase()
     .replace(/[_-]+/g, " ");
+}
+
+function isRequestPaid(record) {
+  const paymentStatus = firstText(record.paymentStatus, record.payment?.status).toLowerCase();
+  return record.isPaid === true || ["paid", "success", "succeeded", "captured", "complete", "completed"].includes(paymentStatus);
 }
 
 function requestBucket(status) {
@@ -217,6 +230,8 @@ function requestCategories(request) {
       priceCurrency: firstText(item.priceCurrency) || null,
       estimatedFee: item.estimatedFee ?? null,
       finalFee: item.finalFee ?? item.collectionFee ?? null,
+      recycling: item.recycling && typeof item.recycling === "object" ? item.recycling : null,
+      processingStatus: firstText(item.recycling?.processingStatus, item.processingStatus) || "PENDING",
       });
     });
   }
@@ -231,6 +246,8 @@ function requestCategories(request) {
     priceCurrency: null,
     estimatedFee: null,
     finalFee: null,
+    recycling: null,
+    processingStatus: "PENDING",
   }));
 }
 
@@ -333,6 +350,7 @@ function toCustomerRequestDetails(request, operator = null) {
       ? request.finalCollectionFeeByCurrency
       : null,
     finalCollectionFeeCurrency: firstText(request.finalCollectionFeeCurrency) || null,
+    processingStatus: firstText(request.processingStatus) || "PENDING",
     currency,
     collectionNotes: firstText(request.collectionNotes, request.operatorNotes, request.notes),
     recyclingSummary,
@@ -1466,6 +1484,8 @@ app.get("/api/operator/requests/:id", requireRole("operator"), async (request, r
       priceCurrency: firstText(item.priceCurrency) || null,
       calculatedFinalFee: optionalAmount(item.calculatedFinalFee),
       finalFee: optionalAmount(item.finalFee),
+      recycling: item.recycling && typeof item.recycling === "object" ? item.recycling : null,
+      processingStatus: firstText(item.processingStatus, item.recycling?.processingStatus) || "PENDING",
     }));
 
     return response.json({ request: {
@@ -1499,6 +1519,7 @@ app.get("/api/operator/requests/:id", requireRole("operator"), async (request, r
       finalCollectionFeeCurrency: firstText(record.finalCollectionFeeCurrency) || null,
       finalFeeConfirmedAt: requestDate(record.finalFeeConfirmedAt),
       paymentStatus: firstText(record.paymentStatus, record.payment?.status) || "UNPAID",
+      processingStatus: firstText(record.processingStatus) || "PENDING",
       collectionStartedAt: requestDate(record.collectionStartedAt),
     } });
   } catch (error) {
@@ -1762,6 +1783,227 @@ app.post("/api/operator/requests/:id/confirm-final-fee", requireRole("operator")
   } catch (error) {
     console.error("Failed to confirm operator final fee.", error);
     return response.status(503).json({ message: "The final collection fee could not be confirmed right now." });
+  }
+});
+
+app.get("/api/operator/recycling", requireRole("operator"), async (request, response) => {
+  response.set("Cache-Control", "no-store");
+  try {
+    const database = mongoClient.db();
+    const [records, centers] = await Promise.all([
+      database.collection("collectionRequests")
+        .find(operatorAssignmentFilter(request.authUser.id))
+        .project({ requestNumber: 1, referenceNumber: 1, trackingId: 1, status: 1, requestStatus: 1, collectionStatus: 1, paymentStatus: 1, payment: 1, isPaid: 1, items: 1, categoryName: 1, wasteCategory: 1, category: 1, wasteType: 1, updatedAt: 1 })
+        .sort({ updatedAt: -1, createdAt: -1 })
+        .toArray(),
+      database.collection("recyclingCenters").find(activeRecyclingCenterFilter).project({ name: 1, centerName: 1, title: 1, city: 1, address: 1 }).sort({ name: 1 }).toArray(),
+    ]);
+
+    const requests = records
+      .filter((record) => isRequestPaid(record) && requestStatus(record) !== "completed")
+      .map((record) => ({
+        id: String(record._id),
+        requestNumber: firstText(record.requestNumber, record.referenceNumber, record.trackingId) || String(record._id),
+        status: firstText(record.status, record.requestStatus, record.collectionStatus) || "Unknown",
+        processingStatus: firstText(record.processingStatus) || "PENDING",
+        categories: requestCategories(record).map((item, itemIndex) => ({
+          itemIndex,
+          categoryId: item.categoryId,
+          categoryName: item.name,
+          actualWeightKg: optionalAmount(item.actualWeightKg),
+          recycling: item.recycling,
+          processingStatus: firstText(item.recycling?.processingStatus) || "PENDING",
+        })),
+      }));
+
+    return response.json({
+      requests,
+      recyclingCenters: centers.map((center) => ({
+        id: String(center._id),
+        name: firstText(center.name, center.centerName, center.title) || "Recycling center",
+        city: firstText(center.city),
+        address: firstText(center.address),
+      })),
+    });
+  } catch (error) {
+    console.error("Failed to load operator recycling queue.", error);
+    return response.status(503).json({ message: "The recycling workspace is temporarily unavailable." });
+  }
+});
+
+app.post("/api/operator/recycling/:id", requireRole("operator"), async (request, response) => {
+  response.set("Cache-Control", "no-store");
+  const requestId = typeof request.params.id === "string" ? request.params.id : "";
+  if (!ObjectId.isValid(requestId)) return response.status(404).json({ message: "Assigned request not found." });
+  const submittedItems = request.body?.items;
+  if (!Array.isArray(submittedItems) || submittedItems.length < 1 || submittedItems.length > 12) {
+    return response.status(400).json({ message: "Submit recycling details for every waste category in this request." });
+  }
+
+  try {
+    const database = mongoClient.db();
+    const ownerFilter = { $and: [operatorAssignmentFilter(request.authUser.id), { _id: new ObjectId(requestId) }] };
+    const record = await database.collection("collectionRequests").findOne(ownerFilter);
+    if (!record) return response.status(404).json({ message: "Assigned request not found." });
+    if (!isRequestPaid(record)) return response.status(409).json({ message: "Recycling details can be recorded only after successful payment." });
+    if (requestStatus(record) !== "awaiting payment") return response.status(409).json({ message: "This request is no longer open for recycling updates." });
+
+    const savedItems = Array.isArray(record.items) ? record.items : [];
+    if (!savedItems.length || savedItems.length !== submittedItems.length) {
+      return response.status(400).json({ message: "Recycling quantities must match every category in the collection request." });
+    }
+
+    const submittedByIndex = new Map();
+    for (const submitted of submittedItems) {
+      if (!Number.isInteger(submitted?.itemIndex) || submitted.itemIndex < 0 || submitted.itemIndex >= savedItems.length || submittedByIndex.has(submitted.itemIndex)) {
+        return response.status(400).json({ message: "A waste category reference is invalid or repeated." });
+      }
+      submittedByIndex.set(submitted.itemIndex, submitted);
+    }
+    if (submittedByIndex.size !== savedItems.length) return response.status(400).json({ message: "Submit recycling details for every waste category." });
+
+    const centers = database.collection("recyclingCenters");
+    const processedAt = new Date();
+    const updatedItems = [];
+    for (let itemIndex = 0; itemIndex < savedItems.length; itemIndex += 1) {
+      const savedItem = savedItems[itemIndex];
+      const submitted = submittedByIndex.get(itemIndex);
+      const actualWeightKg = numericInput(savedItem.actualWeightKg);
+      const recyclableWeightKg = numericInput(submitted.recyclableWeightKg);
+      const nonRecyclableWeightKg = numericInput(submitted.nonRecyclableWeightKg);
+      if (actualWeightKg === null || recyclableWeightKg === null || nonRecyclableWeightKg === null || recyclableWeightKg < 0 || nonRecyclableWeightKg < 0) {
+        return response.status(400).json({ message: `Enter valid recyclable and non-recyclable weights for ${firstText(savedItem.categoryName, savedItem.name) || "each category"}.` });
+      }
+      const totalProcessedWeight = recyclableWeightKg + nonRecyclableWeightKg;
+      if (Math.abs(totalProcessedWeight - actualWeightKg) > 0.01) {
+        return response.status(400).json({ message: `Recyclable and non-recyclable weights must add up to the actual collected weight for ${firstText(savedItem.categoryName, savedItem.name) || "each category"}.` });
+      }
+
+      const processingNotes = typeof submitted.processingNotes === "string" ? submitted.processingNotes.trim() : "";
+      if (processingNotes.length > 1000) return response.status(400).json({ message: "Processing notes must be 1,000 characters or fewer." });
+      const centerId = typeof submitted.recyclingCenterId === "string" ? submitted.recyclingCenterId.trim() : "";
+      let recyclingCenter = null;
+      if (centerId) {
+        const centerFilter = ObjectId.isValid(centerId) ? { _id: new ObjectId(centerId) } : { centerId };
+        const center = await centers.findOne({ $and: [activeRecyclingCenterFilter, centerFilter] }, { projection: { name: 1, centerName: 1, title: 1, city: 1, address: 1 } });
+        if (!center) return response.status(400).json({ message: "Choose an active recycling center from the list." });
+        recyclingCenter = {
+          id: String(center._id),
+          name: firstText(center.name, center.centerName, center.title) || "Recycling center",
+          city: firstText(center.city),
+          address: firstText(center.address),
+        };
+      }
+
+      updatedItems.push({
+        ...savedItem,
+        recycling: {
+          actualWeightKg,
+          recyclableWeightKg,
+          nonRecyclableWeightKg,
+          recyclingCenter,
+          processingNotes,
+          processingStatus: "PROCESSED",
+          processedAt,
+          processedBy: request.authUser.id,
+        },
+      });
+    }
+
+    const result = await database.collection("collectionRequests").updateOne({
+      $and: [ownerFilter, operatorStatusFilter(["AWAITING_PAYMENT"])],
+    }, {
+      $set: {
+        items: updatedItems,
+        processingStatus: "PROCESSED",
+        recyclingUpdatedAt: processedAt,
+        recyclingUpdatedBy: request.authUser.id,
+        updatedAt: processedAt,
+      },
+    });
+    if (!result.matchedCount) return response.status(409).json({ message: "The request changed before recycling details were saved. Refresh and try again." });
+    return response.json({ message: "Waste sorting and recycling details saved.", processingStatus: "PROCESSED" });
+  } catch (error) {
+    console.error("Failed to save operator recycling details.", error);
+    return response.status(503).json({ message: "Recycling details could not be saved right now." });
+  }
+});
+
+app.post("/api/operator/recycling/:id/complete", requireRole("operator"), async (request, response) => {
+  response.set("Cache-Control", "no-store");
+  const requestId = typeof request.params.id === "string" ? request.params.id : "";
+  if (!ObjectId.isValid(requestId)) return response.status(404).json({ message: "Assigned request not found." });
+  try {
+    const database = mongoClient.db();
+    const ownerFilter = { $and: [operatorAssignmentFilter(request.authUser.id), { _id: new ObjectId(requestId) }] };
+    const record = await database.collection("collectionRequests").findOne(ownerFilter);
+    if (!record) return response.status(404).json({ message: "Assigned request not found." });
+    if (!isRequestPaid(record)) return response.status(409).json({ message: "A request can be completed only after successful payment." });
+    const items = Array.isArray(record.items) ? record.items : [];
+    if (!items.length || items.some((item) => item?.recycling?.processingStatus !== "PROCESSED")) {
+      return response.status(409).json({ message: "Process every waste category before completing this request." });
+    }
+    const completedAt = new Date();
+    const result = await database.collection("collectionRequests").updateOne({
+      $and: [ownerFilter, operatorStatusFilter(["AWAITING_PAYMENT"])],
+    }, {
+      $set: { status: "COMPLETED", processingStatus: "PROCESSED", completedAt, completedBy: request.authUser.id, updatedAt: completedAt },
+    });
+    if (!result.matchedCount) return response.status(409).json({ message: "The request changed before it could be completed. Refresh and try again." });
+    return response.json({ message: "All categories are processed. The request is now complete.", status: "COMPLETED" });
+  } catch (error) {
+    console.error("Failed to complete operator recycling request.", error);
+    return response.status(503).json({ message: "The request could not be completed right now." });
+  }
+});
+
+app.get("/api/admin/requests", requireRole("admin"), async (request, response) => {
+  response.set("Cache-Control", "no-store");
+  try {
+    const records = await mongoClient.db().collection("collectionRequests")
+      .find({})
+      .project({ requestNumber: 1, referenceNumber: 1, trackingId: 1, status: 1, requestStatus: 1, collectionStatus: 1, paymentStatus: 1, payment: 1, processingStatus: 1, updatedAt: 1, createdAt: 1 })
+      .sort({ updatedAt: -1, createdAt: -1 })
+      .limit(100)
+      .toArray();
+    return response.json({ requests: records.map((record) => ({
+      id: String(record._id),
+      requestNumber: firstText(record.requestNumber, record.referenceNumber, record.trackingId) || String(record._id),
+      status: firstText(record.status, record.requestStatus, record.collectionStatus) || "Unknown",
+      paymentStatus: firstText(record.paymentStatus, record.payment?.status) || "UNPAID",
+      processingStatus: firstText(record.processingStatus) || "PENDING",
+      updatedAt: requestDate(record.updatedAt ?? record.createdAt),
+    })) });
+  } catch (error) {
+    console.error("Failed to load Admin collection requests.", error);
+    return response.status(503).json({ message: "Collection requests are temporarily unavailable." });
+  }
+});
+
+app.get("/api/admin/requests/:id", requireRole("admin"), async (request, response) => {
+  response.set("Cache-Control", "no-store");
+  const requestId = typeof request.params.id === "string" ? request.params.id : "";
+  if (!ObjectId.isValid(requestId)) return response.status(404).json({ message: "Collection request not found." });
+  try {
+    const record = await mongoClient.db().collection("collectionRequests").findOne({ _id: new ObjectId(requestId) });
+    if (!record) return response.status(404).json({ message: "Collection request not found." });
+    return response.json({ request: {
+      id: String(record._id),
+      requestNumber: firstText(record.requestNumber, record.referenceNumber, record.trackingId) || String(record._id),
+      status: firstText(record.status, record.requestStatus, record.collectionStatus) || "Unknown",
+      paymentStatus: firstText(record.paymentStatus, record.payment?.status) || "UNPAID",
+      processingStatus: firstText(record.processingStatus) || "PENDING",
+      categories: requestCategories(record).map((item, itemIndex) => ({
+        itemIndex,
+        categoryName: item.name,
+        actualWeightKg: optionalAmount(item.actualWeightKg),
+        recycling: item.recycling,
+        processingStatus: firstText(item.recycling?.processingStatus) || "PENDING",
+      })),
+    } });
+  } catch (error) {
+    console.error("Failed to load Admin request recycling details.", error);
+    return response.status(503).json({ message: "Request details are temporarily unavailable." });
   }
 });
 
