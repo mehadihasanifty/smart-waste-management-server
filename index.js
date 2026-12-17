@@ -261,6 +261,77 @@ function toCustomerRequestDetails(request, operator = null) {
   };
 }
 
+function toCustomerPaymentRecord(payment, request) {
+  const status = firstText(payment.status, payment.paymentStatus, payment.payment_status, payment.transactionStatus, request.paymentStatus, request.payment?.status) || "UNKNOWN";
+  const transactionId = firstText(payment.transactionId, payment.transaction_id, payment.txnId, payment.tranId, payment.tran_id, payment.bank_tran_id, payment.val_id, payment.paymentIntentId, payment.stripePaymentIntentId, payment.paymentId, payment._id?.toString?.());
+  const method = firstText(payment.paymentMethod, payment.payment_method, payment.method, payment.card_type, payment.gateway, payment.provider, request.paymentMethod, request.payment?.method);
+  const amount = optionalAmount(
+    payment.amountPaid, payment.paymentAmount, payment.transactionAmount, payment.store_amount, payment.storeAmount, payment.amount,
+    request.amountPaid, request.paidAmount, request.paymentAmount, request.payment?.amount,
+    request.finalCollectionFee, request.finalFee, request.collectionFee,
+  );
+  const paidAt = requestDate(payment.paidAt ?? payment.paymentDate ?? payment.transactionDate ?? payment.tran_date ?? payment.createdAt ?? payment.date ?? request.paidAt ?? request.paymentDate ?? request.payment?.paidAt ?? request.payment?.createdAt);
+
+  return {
+    id: transactionId || `${String(request._id)}:${String(payment._id ?? payment.index ?? "payment")}`,
+    requestId: String(request._id),
+    requestNumber: firstText(request.requestNumber, request.referenceNumber, request.trackingId) || String(request._id),
+    transactionId: transactionId || null,
+    amount,
+    currency: firstText(payment.currency, payment.paymentCurrency, request.paymentCurrency, request.currency, request.payment?.currency) || null,
+    method: method || "Not specified",
+    paymentDate: paidAt,
+    status,
+    reference: firstText(payment.reference, payment.bankTransactionId, payment.bank_tran_id, payment.cardLast4),
+  };
+}
+
+function requestPaymentEvents(request) {
+  const payments = Array.isArray(request.payments) ? request.payments : [];
+  if (payments.length) return payments.filter((payment) => payment && typeof payment === "object").map((payment, index) => ({ ...payment, index }));
+  if (request.payment && typeof request.payment === "object") return [request.payment];
+
+  const hasPaymentMetadata = Boolean(firstText(
+    request.transactionId, request.transaction_id, request.txnId, request.tran_id, request.bank_tran_id, request.paymentIntentId, request.paymentMethod, request.payment_method,
+    request.paymentDate, request.paidAt, request.paymentStatus,
+  )) || request.amountPaid !== undefined || request.paidAmount !== undefined || request.paymentAmount !== undefined;
+  if (!hasPaymentMetadata) return [];
+  const status = firstText(request.paymentStatus).toLowerCase();
+  const hasTransaction = Boolean(firstText(request.transactionId, request.transaction_id, request.txnId, request.tran_id, request.bank_tran_id, request.paymentIntentId, request.paymentMethod, request.payment_method, request.paymentDate, request.paidAt))
+    || request.amountPaid !== undefined || request.paidAmount !== undefined || request.paymentAmount !== undefined
+    || (status && !["unpaid", "not paid"].includes(status));
+  if (!hasTransaction) return [];
+
+  return [{
+    transactionId: request.transactionId,
+    transaction_id: request.transaction_id,
+    txnId: request.txnId,
+    tran_id: request.tran_id,
+    bank_tran_id: request.bank_tran_id,
+    paymentMethod: request.paymentMethod,
+    payment_method: request.payment_method,
+    paymentDate: request.paymentDate,
+    paidAt: request.paidAt,
+    paymentStatus: request.paymentStatus,
+    amountPaid: request.amountPaid,
+    paidAmount: request.paidAmount,
+    paymentAmount: request.paymentAmount,
+    paymentCurrency: request.paymentCurrency,
+  }];
+}
+
+function hasPaymentTransaction(payment) {
+  const status = firstText(payment.status, payment.paymentStatus, payment.payment_status, payment.transactionStatus).toLowerCase();
+  return Boolean(firstText(
+    payment.transactionId, payment.transaction_id, payment.txnId, payment.tranId, payment.tran_id,
+    payment.bank_tran_id, payment.val_id, payment.paymentIntentId, payment.paymentId,
+    payment.paymentMethod, payment.payment_method, payment.method, payment.card_type,
+    payment.gateway, payment.provider, payment.paymentDate, payment.paidAt,
+    payment.transactionDate, payment.tran_date,
+  )) || payment.amount !== undefined || payment.amountPaid !== undefined || payment.paymentAmount !== undefined
+    || (status && !["unpaid", "not paid"].includes(status));
+}
+
 function requestCategoryName(request) {
   const category = request.categoryName ?? request.wasteCategory ?? request.category ?? request.wasteType;
   if (Array.isArray(category)) {
@@ -928,6 +999,85 @@ app.post("/api/customer/collection-requests/:id/cancel", requireRole("customer")
   } catch (error) {
     console.error("Failed to cancel customer collection request.", error);
     return response.status(503).json({ message: "The request could not be cancelled right now." });
+  }
+});
+
+app.get("/api/customer/payments", requireRole("customer"), async (request, response) => {
+  response.set("Cache-Control", "no-store");
+
+  try {
+    const database = mongoClient.db();
+    const ownedRequests = await database.collection("collectionRequests")
+      .find(customerRequestOwnerFilter(request.authUser.id))
+      .project({
+        requestNumber: 1, referenceNumber: 1, trackingId: 1, payment: 1, payments: 1,
+        paymentStatus: 1, payment_status: 1, paymentMethod: 1, payment_method: 1, transactionId: 1, transaction_id: 1, txnId: 1, tran_id: 1, bank_tran_id: 1, val_id: 1, paymentIntentId: 1,
+        paymentDate: 1, paidAt: 1, amountPaid: 1, paidAmount: 1, paymentAmount: 1,
+        paymentCurrency: 1, currency: 1, finalCollectionFee: 1, finalFee: 1, collectionFee: 1,
+        estimatedTotalFee: 1, createdAt: 1,
+      })
+      .toArray();
+
+    const requestsByReference = new Map();
+    const requestIds = [];
+    const requestNumbers = [];
+    for (const record of ownedRequests) {
+      const id = String(record._id);
+      requestIds.push(id, record._id);
+      const number = firstText(record.requestNumber, record.referenceNumber, record.trackingId);
+      requestsByReference.set(id, record);
+      if (number) {
+        requestNumbers.push(number);
+        requestsByReference.set(number, record);
+      }
+    }
+
+    const records = [];
+    const seenPayments = new Set();
+    const addPayment = (payment, ownerRequest) => {
+      if (!ownerRequest || !payment || typeof payment !== "object" || !hasPaymentTransaction(payment)) return;
+      const row = toCustomerPaymentRecord(payment, ownerRequest);
+      const dedupeKey = row.transactionId ? `transaction:${row.transactionId}`
+        : payment._id ? `payment:${String(payment._id)}`
+          : `${row.requestId}:${row.paymentDate}:${row.amount}:${row.method}:${row.status}`;
+      if (seenPayments.has(dedupeKey)) return;
+      seenPayments.add(dedupeKey);
+      records.push(row);
+    };
+
+    for (const ownedRequest of ownedRequests) {
+      for (const payment of requestPaymentEvents(ownedRequest)) addPayment(payment, ownedRequest);
+    }
+
+    if (requestIds.length) {
+      const linkedPayments = await database.collection("payments").find({
+        $or: [
+          { requestId: { $in: requestIds } },
+          { collectionRequestId: { $in: requestIds } },
+          { collectionRequest: { $in: requestIds } },
+          { "request.id": { $in: requestIds } },
+          ...(requestNumbers.length ? [{ requestNumber: { $in: requestNumbers } }] : []),
+        ],
+      }).toArray();
+
+      for (const payment of linkedPayments) {
+        const linkedRequest = firstText(
+          payment.requestId?.toString?.(),
+          payment.collectionRequestId?.toString?.(),
+          payment.collectionRequest?.toString?.(),
+          payment.request?.id?.toString?.(),
+          payment.request?._id?.toString?.(),
+          payment.requestNumber,
+        );
+        addPayment(payment, requestsByReference.get(linkedRequest));
+      }
+    }
+
+    records.sort((a, b) => (b.paymentDate ? new Date(b.paymentDate).getTime() : 0) - (a.paymentDate ? new Date(a.paymentDate).getTime() : 0));
+    return response.json({ payments: records });
+  } catch (error) {
+    console.error("Failed to load customer payment history.", error);
+    return response.status(503).json({ message: "Your payment history is temporarily unavailable." });
   }
 });
 
