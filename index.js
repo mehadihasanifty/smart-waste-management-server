@@ -244,6 +244,33 @@ function optionalAmount(...values) {
   return null;
 }
 
+function calculateFinalCollectionFee(items) {
+  if (!Array.isArray(items) || items.length === 0) return null;
+  const totals = new Map();
+  const pricedItems = [];
+
+  for (const item of items) {
+    const actualWeightKg = numericInput(item.actualWeightKg);
+    const savedUnitPricePerKg = numericInput(item.unitPricePerKg);
+    if (actualWeightKg === null || actualWeightKg < 0 || savedUnitPricePerKg === null || savedUnitPricePerKg < 0) return null;
+
+    const priceCurrency = firstText(item.priceCurrency) || null;
+    const calculatedFinalFee = Math.round(actualWeightKg * savedUnitPricePerKg * 100) / 100;
+    const currencyKey = priceCurrency ?? "UNSPECIFIED";
+    totals.set(currencyKey, Math.round(((totals.get(currencyKey) ?? 0) + calculatedFinalFee) * 100) / 100);
+    pricedItems.push({ ...item, calculatedFinalFee });
+  }
+
+  const entries = [...totals.entries()];
+  const oneCurrency = entries.length === 1;
+  return {
+    items: pricedItems,
+    amount: oneCurrency ? entries[0][1] : null,
+    currency: oneCurrency && entries[0][0] !== "UNSPECIFIED" ? entries[0][0] : null,
+    byCurrency: Object.fromEntries(entries),
+  };
+}
+
 function toCustomerRequestDetails(request, operator = null) {
   const status = firstText(request.status, request.requestStatus, request.collectionStatus) || "Unknown";
   const pickup = request.pickup && typeof request.pickup === "object" ? request.pickup : {};
@@ -302,6 +329,10 @@ function toCustomerRequestDetails(request, operator = null) {
       ? request.estimatedTotalFeeByCurrency
       : null,
     finalCollectionFee: finalFee,
+    finalCollectionFeeByCurrency: request.finalCollectionFeeByCurrency && typeof request.finalCollectionFeeByCurrency === "object"
+      ? request.finalCollectionFeeByCurrency
+      : null,
+    finalCollectionFeeCurrency: firstText(request.finalCollectionFeeCurrency) || null,
     currency,
     collectionNotes: firstText(request.collectionNotes, request.operatorNotes, request.notes),
     recyclingSummary,
@@ -1262,7 +1293,7 @@ app.get("/api/operator/dashboard/overview", requireRole("operator"), async (requ
 
     const newStatuses = new Set(["assigned", "approved", "new", "new assigned", "assigned to operator"]);
     const scheduledStatuses = new Set(["scheduled", "pickup scheduled", "confirmed"]);
-    const collectedStatuses = new Set(["collected", "picked up"]);
+    const collectedStatuses = new Set(["collected", "picked up", "awaiting payment"]);
     const completedStatuses = new Set(["completed", "done"]);
     const stats = {
       totalAssignedRequests: records.length,
@@ -1431,6 +1462,10 @@ app.get("/api/operator/requests/:id", requireRole("operator"), async (request, r
       estimatedWeightKg: item.estimatedWeightKg,
       actualWeightKg: item.actualWeightKg,
       description: item.description,
+      unitPricePerKg: optionalAmount(item.unitPricePerKg),
+      priceCurrency: firstText(item.priceCurrency) || null,
+      calculatedFinalFee: optionalAmount(item.calculatedFinalFee),
+      finalFee: optionalAmount(item.finalFee),
     }));
 
     return response.json({ request: {
@@ -1456,6 +1491,14 @@ app.get("/api/operator/requests/:id", requireRole("operator"), async (request, r
       collectionNotes: firstText(record.collectionNotes, record.operatorNotes),
       collectionProofFileId: firstText(record.collectionProofFileId) || null,
       actualTotalWeightKg: optionalAmount(record.actualTotalWeightKg),
+      calculatedFinalFee: optionalAmount(record.calculatedFinalFee),
+      calculatedFinalFeeByCurrency: record.calculatedFinalFeeByCurrency && typeof record.calculatedFinalFeeByCurrency === "object" ? record.calculatedFinalFeeByCurrency : null,
+      calculatedFinalFeeCurrency: firstText(record.calculatedFinalFeeCurrency) || null,
+      finalCollectionFee: optionalAmount(record.finalCollectionFee),
+      finalCollectionFeeByCurrency: record.finalCollectionFeeByCurrency && typeof record.finalCollectionFeeByCurrency === "object" ? record.finalCollectionFeeByCurrency : null,
+      finalCollectionFeeCurrency: firstText(record.finalCollectionFeeCurrency) || null,
+      finalFeeConfirmedAt: requestDate(record.finalFeeConfirmedAt),
+      paymentStatus: firstText(record.paymentStatus, record.payment?.status) || "UNPAID",
       collectionStartedAt: requestDate(record.collectionStartedAt),
     } });
   } catch (error) {
@@ -1606,6 +1649,10 @@ app.post(
       const collectedAt = new Date();
       const updatedItems = storedItems.map((item, index) => ({ ...item, actualWeightKg: weightsByIndex.get(index), collectedAt }));
       const actualTotalWeightKg = [...weightsByIndex.values()].reduce((total, weight) => total + weight, 0);
+      const feeCalculation = calculateFinalCollectionFee(updatedItems);
+      if (!feeCalculation) {
+        return response.status(409).json({ message: "A saved category price is missing. Ask an Admin to correct the request pricing before recording the collection." });
+      }
 
       if (proofFile) {
         const gridFsBucket = new GridFSBucket(database, { bucketName: "collectionProofImages" });
@@ -1625,8 +1672,11 @@ app.post(
         $and: [ownerFilter, operatorStatusFilter(["IN_PROGRESS", "COLLECTION STARTED"])],
       }, {
         $set: {
-          items: updatedItems,
+          items: feeCalculation.items,
           actualTotalWeightKg,
+          calculatedFinalFee: feeCalculation.amount,
+          calculatedFinalFeeByCurrency: feeCalculation.byCurrency,
+          calculatedFinalFeeCurrency: feeCalculation.currency,
           collectionDate,
           collectedAt,
           collectionNotes,
@@ -1645,6 +1695,9 @@ app.post(
         message: "Collection details saved successfully.",
         status: "COLLECTED",
         actualTotalWeightKg,
+        calculatedFinalFee: feeCalculation.amount,
+        calculatedFinalFeeByCurrency: feeCalculation.byCurrency,
+        currency: feeCalculation.currency,
         collectionDate: collectionDate.toISOString(),
         collectionProofFileId: proofFileId,
       });
@@ -1657,6 +1710,60 @@ app.post(
     }
   },
 );
+
+app.post("/api/operator/requests/:id/confirm-final-fee", requireRole("operator"), async (request, response) => {
+  response.set("Cache-Control", "no-store");
+  const requestId = typeof request.params.id === "string" ? request.params.id : "";
+  if (!ObjectId.isValid(requestId)) return response.status(404).json({ message: "Assigned request not found." });
+
+  try {
+    const database = mongoClient.db();
+    const ownerFilter = { $and: [operatorAssignmentFilter(request.authUser.id), { _id: new ObjectId(requestId) }] };
+    const record = await database.collection("collectionRequests").findOne(ownerFilter, {
+      projection: { status: 1, requestStatus: 1, collectionStatus: 1, items: 1 },
+    });
+    if (!record) return response.status(404).json({ message: "Assigned request not found." });
+    if (requestStatus(record) !== "collected") {
+      return response.status(409).json({ message: "Record the actual collection before confirming its final fee." });
+    }
+
+    const items = Array.isArray(record.items) ? record.items : [];
+    const feeCalculation = calculateFinalCollectionFee(items);
+    if (!feeCalculation) {
+      return response.status(409).json({ message: "The saved category prices or actual weights are incomplete. The final fee cannot be confirmed." });
+    }
+
+    const confirmedAt = new Date();
+    const itemsWithFinalFees = feeCalculation.items.map((item) => ({ ...item, finalFee: item.calculatedFinalFee }));
+    const result = await database.collection("collectionRequests").updateOne({
+      $and: [ownerFilter, operatorStatusFilter(["COLLECTED"])],
+    }, {
+      $set: {
+        items: itemsWithFinalFees,
+        finalCollectionFee: feeCalculation.amount,
+        finalCollectionFeeByCurrency: feeCalculation.byCurrency,
+        finalCollectionFeeCurrency: feeCalculation.currency,
+        finalFeeConfirmedAt: confirmedAt,
+        finalFeeConfirmedBy: request.authUser.id,
+        paymentStatus: "UNPAID",
+        status: "AWAITING_PAYMENT",
+        updatedAt: confirmedAt,
+      },
+    });
+    if (!result.matchedCount) return response.status(409).json({ message: "The request status changed before the final fee was confirmed. Refresh and try again." });
+
+    return response.json({
+      message: "Final fee confirmed and sent to the Customer for payment.",
+      status: "AWAITING_PAYMENT",
+      finalCollectionFee: feeCalculation.amount,
+      finalCollectionFeeByCurrency: feeCalculation.byCurrency,
+      currency: feeCalculation.currency,
+    });
+  } catch (error) {
+    console.error("Failed to confirm operator final fee.", error);
+    return response.status(503).json({ message: "The final collection fee could not be confirmed right now." });
+  }
+});
 
 app.get("/api/private/me", requireAuth, (request, response) => {
   response.set("Cache-Control", "no-store");
