@@ -593,7 +593,7 @@ const app = express();
 const port = Number(process.env.PORT ?? 5000);
 const wasteImageUpload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 3 * 1024 * 1024, files: 12, fields: 4, parts: 16 },
+  limits: { fileSize: 3 * 1024 * 1024, files: 12, fields: 8, parts: 20 },
   fileFilter: (_request, file, callback) => {
     const supportedTypes = ["image/jpeg", "image/png", "image/webp"];
     if (!supportedTypes.includes(file.mimetype)) {
@@ -690,8 +690,7 @@ app.get("/api/categories", async (_request, response) => {
   response.set("Cache-Control", "no-store");
 
   try {
-    const records = await mongoClient
-      .db()
+    const records = await mongoDatabase
       .collection("categories")
       .find(activeCategoryFilter)
       .project({
@@ -732,6 +731,207 @@ app.get("/api/categories", async (_request, response) => {
   } catch (error) {
     console.error("Failed to load active waste categories.", error);
     response.status(503).json({ message: "Waste categories are temporarily unavailable." });
+  }
+});
+
+app.get("/api/category-images/:id", async (request, response) => {
+  const imageId = typeof request.params.id === "string" ? request.params.id : "";
+  if (!ObjectId.isValid(imageId)) return response.status(404).end();
+  try {
+    const bucket = new GridFSBucket(mongoDatabase, { bucketName: "wasteCategories" });
+    const file = await mongoDatabase.collection("wasteCategories.files").findOne({ _id: new ObjectId(imageId) });
+    if (!file) return response.status(404).end();
+    response.set("Content-Type", firstText(file.metadata?.contentType) || "application/octet-stream");
+    response.set("Cache-Control", "public, max-age=86400, immutable");
+    return bucket.openDownloadStream(new ObjectId(imageId)).pipe(response);
+  } catch (error) {
+    console.error("Failed to load a category image.", error);
+    return response.status(503).end();
+  }
+});
+
+function parseCategoryActive(value, fallback = true) {
+  if (value === undefined || value === null || value === "") return fallback;
+  if (typeof value === "boolean") return value;
+  return ["true", "1", "active"].includes(String(value).trim().toLowerCase());
+}
+
+function validCategoryImageUrl(value) {
+  if (typeof value !== "string" || !value.trim()) return false;
+  try {
+    const parsed = new URL(value.trim());
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+function parseCategoryImageUpload(request, response, next) {
+  wasteImageUpload.single("categoryImage")(request, response, (error) => {
+    if (!error) return next();
+    const message = error instanceof multer.MulterError && error.code === "LIMIT_FILE_SIZE"
+      ? "Category image must be 3 MB or smaller."
+      : error.message || "The category image could not be processed.";
+    return response.status(400).json({ message });
+  });
+}
+
+function categoryFieldsFromBody(body, existing = {}) {
+  const name = typeof body.name === "string" ? body.name.trim() : firstText(existing.name, existing.categoryName);
+  const description = typeof body.description === "string" ? body.description.trim() : firstText(existing.shortDescription, existing.description, existing.details);
+  const rawPrice = body.pricePerKg === undefined ? categoryPrice(existing) : numericInput(body.pricePerKg);
+  if (!name || name.length > 80) return { error: "Enter a category name up to 80 characters." };
+  if (!description || description.length > 1200) return { error: "Enter a category description up to 1,200 characters." };
+  if (rawPrice === null || rawPrice < 0 || rawPrice > 1_000_000) return { error: "Enter a valid price per kilogram from 0 to 1,000,000." };
+  return {
+    values: {
+      name,
+      description,
+      pricePerKg: Math.round(rawPrice * 100) / 100,
+      priceCurrency: firstText(body.priceCurrency, existing.priceCurrency, existing.currency) || "BDT",
+      isActive: parseCategoryActive(body.isActive, parseCategoryActive(existing.isActive ?? existing.active ?? existing.status, true)),
+    },
+  };
+}
+
+async function saveCategoryImage(request, file) {
+  if (!file) return null;
+  if (!hasValidImageSignature(file)) throw new Error("Upload a valid JPEG, PNG, or WebP category image.");
+  const bucket = new GridFSBucket(mongoDatabase, { bucketName: "wasteCategories" });
+  const upload = bucket.openUploadStream(`${Date.now()}-${file.originalname.replace(/[\\/\0]/g, "_")}`, {
+    contentType: file.mimetype,
+    metadata: { uploadedBy: request.authUser.id, purpose: "waste-category" },
+  });
+  await new Promise((resolve, reject) => {
+    upload.once("error", reject);
+    upload.once("finish", resolve);
+    upload.end(file.buffer);
+  });
+  const origin = new URL(betterAuthUrl).origin;
+  return { id: upload.id, url: `${origin}/api/category-images/${upload.id}` };
+}
+
+app.get("/api/admin/categories", requireRole("admin"), async (_request, response) => {
+  response.set("Cache-Control", "no-store");
+  try {
+    const categories = await mongoDatabase.collection("categories").find({})
+      .sort({ name: 1, categoryName: 1 })
+      .toArray();
+    return response.json({ categories: categories.map((category) => ({
+      ...toPublicCategory(category),
+      isActive: parseCategoryActive(category.isActive ?? category.active ?? category.status, false),
+      createdAt: requestDate(category.createdAt),
+      updatedAt: requestDate(category.updatedAt),
+    })).filter(Boolean) });
+  } catch (error) {
+    console.error("Failed to load Admin waste categories.", error);
+    return response.status(503).json({ message: "Waste categories are temporarily unavailable." });
+  }
+});
+
+app.post("/api/admin/categories", requireRole("admin"), parseCategoryImageUpload, async (request, response) => {
+  let uploadedImageId = null;
+  try {
+    const fields = categoryFieldsFromBody(request.body ?? {});
+    if (fields.error) return response.status(400).json({ message: fields.error });
+    const submittedImageUrl = typeof request.body.imageUrl === "string" ? request.body.imageUrl.trim() : "";
+    if (!request.file && !validCategoryImageUrl(submittedImageUrl)) return response.status(400).json({ message: "Upload a category image or provide a valid HTTP(S) image URL." });
+    const escapedName = fields.values.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const duplicate = await mongoDatabase.collection("categories").findOne({
+      $or: [{ name: { $regex: `^${escapedName}$`, $options: "i" } }, { categoryName: { $regex: `^${escapedName}$`, $options: "i" } }],
+    });
+    if (duplicate) return response.status(409).json({ message: "A waste category with this name already exists." });
+    let imageUrl = submittedImageUrl || null;
+    if (request.file) {
+      const image = await saveCategoryImage(request, request.file);
+      uploadedImageId = image.id;
+      imageUrl = image.url;
+    }
+    const timestamp = new Date();
+    const category = {
+      ...fields.values,
+      slug: fields.values.name.toLowerCase().normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, ""),
+      imageUrl,
+      active: fields.values.isActive,
+      status: fields.values.isActive ? "ACTIVE" : "INACTIVE",
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    };
+    const result = await mongoDatabase.collection("categories").insertOne(category);
+    return response.status(201).json({ message: "Waste category created.", category: { ...toPublicCategory({ ...category, _id: result.insertedId }), isActive: category.isActive, createdAt: timestamp.toISOString(), updatedAt: timestamp.toISOString() } });
+  } catch (error) {
+    if (uploadedImageId) await new GridFSBucket(mongoDatabase, { bucketName: "wasteCategories" }).delete(uploadedImageId).catch(() => {});
+    console.error("Failed to create Admin waste category.", error);
+    const invalidImage = error instanceof Error && error.message.startsWith("Upload a valid");
+    return response.status(invalidImage ? 400 : 503).json({ message: invalidImage ? error.message : "The waste category could not be created." });
+  }
+});
+
+app.put("/api/admin/categories/:id", requireRole("admin"), parseCategoryImageUpload, async (request, response) => {
+  const categoryId = typeof request.params.id === "string" ? request.params.id : "";
+  if (!ObjectId.isValid(categoryId)) return response.status(404).json({ message: "Waste category not found." });
+  let uploadedImageId = null;
+  try {
+    const collection = mongoDatabase.collection("categories");
+    const existing = await collection.findOne({ _id: new ObjectId(categoryId) });
+    if (!existing) return response.status(404).json({ message: "Waste category not found." });
+    const fields = categoryFieldsFromBody(request.body ?? {}, existing);
+    if (fields.error) return response.status(400).json({ message: fields.error });
+    const submittedImageUrl = typeof request.body.imageUrl === "string" ? request.body.imageUrl.trim() : "";
+    if (!request.file && submittedImageUrl && !validCategoryImageUrl(submittedImageUrl)) return response.status(400).json({ message: "Provide a valid HTTP(S) category image URL." });
+    const escapedName = fields.values.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const duplicate = await collection.findOne({ _id: { $ne: existing._id }, $or: [
+      { name: { $regex: `^${escapedName}$`, $options: "i" } }, { categoryName: { $regex: `^${escapedName}$`, $options: "i" } },
+    ] });
+    if (duplicate) return response.status(409).json({ message: "A waste category with this name already exists." });
+    let imageUrl = submittedImageUrl || categoryImageUrl(existing);
+    if (request.file) {
+      const image = await saveCategoryImage(request, request.file);
+      uploadedImageId = image.id;
+      imageUrl = image.url;
+    }
+    const updatedAt = new Date();
+    const updates = {
+      ...fields.values,
+      imageUrl,
+      active: fields.values.isActive,
+      status: fields.values.isActive ? "ACTIVE" : "INACTIVE",
+      updatedAt,
+    };
+    await collection.updateOne({ _id: existing._id }, { $set: updates });
+    const category = { ...existing, ...updates };
+    return response.json({ message: "Waste category updated.", category: { ...toPublicCategory(category), isActive: category.isActive, createdAt: requestDate(category.createdAt), updatedAt: updatedAt.toISOString() } });
+  } catch (error) {
+    if (uploadedImageId) await new GridFSBucket(mongoDatabase, { bucketName: "wasteCategories" }).delete(uploadedImageId).catch(() => {});
+    console.error("Failed to update Admin waste category.", error);
+    const invalidImage = error instanceof Error && error.message.startsWith("Upload a valid");
+    return response.status(invalidImage ? 400 : 503).json({ message: invalidImage ? error.message : "The waste category could not be updated." });
+  }
+});
+
+app.delete("/api/admin/categories/:id", requireRole("admin"), async (request, response) => {
+  const categoryId = typeof request.params.id === "string" ? request.params.id : "";
+  if (!ObjectId.isValid(categoryId)) return response.status(404).json({ message: "Waste category not found." });
+  const objectId = new ObjectId(categoryId);
+  try {
+    const collection = mongoDatabase.collection("categories");
+    const category = await collection.findOne({ _id: objectId });
+    if (!category) return response.status(404).json({ message: "Waste category not found." });
+    const usedByRequest = await mongoDatabase.collection("collectionRequests").findOne({
+      $or: [
+        { "items.categoryId": { $in: [categoryId, objectId] } },
+        { "items.categoryObjectId": objectId },
+      ],
+    }, { projection: { _id: 1 } });
+    if (usedByRequest) {
+      await collection.updateOne({ _id: objectId }, { $set: { isActive: false, active: false, status: "INACTIVE", updatedAt: new Date() } });
+      return response.json({ message: "This category is already used in a collection request, so it was deactivated instead of deleted.", deactivated: true });
+    }
+    await collection.deleteOne({ _id: objectId });
+    return response.json({ message: "Unused waste category deleted.", deactivated: false });
+  } catch (error) {
+    console.error("Failed to delete Admin waste category.", error);
+    return response.status(503).json({ message: "The waste category could not be removed." });
   }
 });
 
