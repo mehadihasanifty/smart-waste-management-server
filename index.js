@@ -496,6 +496,18 @@ function toPublicServiceArea(area) {
   };
 }
 
+function toAdminServiceArea(area) {
+  const publicArea = toPublicServiceArea(area);
+  if (!publicArea) return null;
+  return {
+    ...publicArea,
+    description: firstText(area.description, area.shortDescription, area.details),
+    isActive: area.isActive === true || (area.isActive === undefined && area.active === true) || (area.isActive === undefined && area.active === undefined && /^active$/i.test(firstText(area.status))),
+    createdAt: requestDate(area.createdAt),
+    updatedAt: requestDate(area.updatedAt),
+  };
+}
+
 function hasValidImageSignature(file) {
   const buffer = file.buffer;
   if (file.mimetype === "image/jpeg") return buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
@@ -1049,6 +1061,119 @@ app.delete("/api/admin/operators/:id", requireRole("admin"), async (request, res
   }
 });
 
+function adminAreaFields(body, existing = {}) {
+  const name = typeof body.name === "string" ? body.name.trim() : firstText(existing.name, existing.areaName, existing.title, existing.label);
+  const city = typeof body.city === "string" ? body.city.trim() : firstText(existing.city, existing.cityName, existing.district, existing.region);
+  const description = typeof body.description === "string" ? body.description.trim() : firstText(existing.description, existing.shortDescription, existing.details);
+  if (name.length < 2 || name.length > 80) return { error: "Area name must be 2 to 80 characters." };
+  if (city.length < 2 || city.length > 100) return { error: "Enter a city or district between 2 and 100 characters." };
+  if (!description || description.length > 500) return { error: "Enter a short description up to 500 characters." };
+  const oldActive = existing.isActive ?? existing.active ?? existing.status;
+  return { values: { name, city, description, isActive: parseCategoryActive(body.isActive, parseCategoryActive(oldActive, true)) } };
+}
+
+async function findDuplicateServiceArea(values, excludeId = null) {
+  const areas = await mongoDatabase.collection("serviceAreas").find(excludeId ? { _id: { $ne: excludeId } } : {})
+    .project({ name: 1, areaName: 1, title: 1, label: 1, city: 1, cityName: 1, district: 1, region: 1 })
+    .toArray();
+  const key = (value) => value.trim().toLocaleLowerCase();
+  return areas.some((area) => key(firstText(area.name, area.areaName, area.title, area.label)) === key(values.name)
+    && key(firstText(area.city, area.cityName, area.district, area.region)) === key(values.city));
+}
+
+app.get("/api/admin/areas", requireRole("admin"), async (_request, response) => {
+  response.set("Cache-Control", "no-store");
+  try {
+    const areas = await mongoDatabase.collection("serviceAreas").find({})
+      .sort({ city: 1, name: 1, areaName: 1 })
+      .toArray();
+    return response.json({ areas: areas.map(toAdminServiceArea).filter(Boolean) });
+  } catch (error) {
+    console.error("Failed to load Admin service areas.", error);
+    return response.status(503).json({ message: "Service areas are temporarily unavailable." });
+  }
+});
+
+app.post("/api/admin/areas", requireRole("admin"), async (request, response) => {
+  try {
+    const fields = adminAreaFields(request.body ?? {});
+    if (fields.error) return response.status(400).json({ message: fields.error });
+    if (typeof request.body?.isActive !== "boolean") return response.status(400).json({ message: "Choose whether the service area is active." });
+    if (await findDuplicateServiceArea(fields.values)) return response.status(409).json({ message: "This area already exists for that city or district." });
+    const now = new Date();
+    const area = { ...fields.values, active: fields.values.isActive, status: fields.values.isActive ? "ACTIVE" : "INACTIVE", createdAt: now, updatedAt: now };
+    const result = await mongoDatabase.collection("serviceAreas").insertOne(area);
+    return response.status(201).json({ message: "Service area created.", area: toAdminServiceArea({ ...area, _id: result.insertedId }) });
+  } catch (error) {
+    console.error("Failed to create Admin service area.", error);
+    return response.status(503).json({ message: "The service area could not be created." });
+  }
+});
+
+app.put("/api/admin/areas/:id", requireRole("admin"), async (request, response) => {
+  const areaId = typeof request.params.id === "string" ? request.params.id : "";
+  if (!ObjectId.isValid(areaId)) return response.status(404).json({ message: "Service area not found." });
+  try {
+    const collection = mongoDatabase.collection("serviceAreas");
+    const existing = await collection.findOne({ _id: new ObjectId(areaId) });
+    if (!existing) return response.status(404).json({ message: "Service area not found." });
+    const fields = adminAreaFields(request.body ?? {}, existing);
+    if (fields.error) return response.status(400).json({ message: fields.error });
+    if (typeof request.body?.isActive !== "boolean") return response.status(400).json({ message: "Choose whether the service area is active." });
+    if (await findDuplicateServiceArea(fields.values, existing._id)) return response.status(409).json({ message: "Another area already exists for that city or district." });
+    const updatedAt = new Date();
+    const updates = { ...fields.values, active: fields.values.isActive, status: fields.values.isActive ? "ACTIVE" : "INACTIVE", updatedAt };
+    await collection.updateOne({ _id: existing._id }, { $set: updates });
+    return response.json({ message: "Service area updated.", area: toAdminServiceArea({ ...existing, ...updates }) });
+  } catch (error) {
+    console.error("Failed to update Admin service area.", error);
+    return response.status(503).json({ message: "Service area information could not be updated." });
+  }
+});
+
+app.patch("/api/admin/areas/:id/status", requireRole("admin"), async (request, response) => {
+  const areaId = typeof request.params.id === "string" ? request.params.id : "";
+  if (!ObjectId.isValid(areaId)) return response.status(404).json({ message: "Service area not found." });
+  if (typeof request.body?.isActive !== "boolean") return response.status(400).json({ message: "Choose whether the service area is active." });
+  try {
+    const updatedAt = new Date();
+    const update = { isActive: request.body.isActive, active: request.body.isActive, status: request.body.isActive ? "ACTIVE" : "INACTIVE", updatedAt };
+    const result = await mongoDatabase.collection("serviceAreas").updateOne({ _id: new ObjectId(areaId) }, { $set: update });
+    if (!result.matchedCount) return response.status(404).json({ message: "Service area not found." });
+    const area = await mongoDatabase.collection("serviceAreas").findOne({ _id: new ObjectId(areaId) });
+    return response.json({ message: `Service area ${request.body.isActive ? "activated" : "deactivated"}.`, area: toAdminServiceArea(area) });
+  } catch (error) {
+    console.error("Failed to change Admin service area status.", error);
+    return response.status(503).json({ message: "Service area status could not be changed." });
+  }
+});
+
+app.delete("/api/admin/areas/:id", requireRole("admin"), async (request, response) => {
+  const areaId = typeof request.params.id === "string" ? request.params.id : "";
+  if (!ObjectId.isValid(areaId)) return response.status(404).json({ message: "Service area not found." });
+  const objectId = new ObjectId(areaId);
+  try {
+    const collection = mongoDatabase.collection("serviceAreas");
+    const area = await collection.findOne({ _id: objectId });
+    if (!area) return response.status(404).json({ message: "Service area not found." });
+    const hasCollectionRequests = await mongoDatabase.collection("collectionRequests").findOne({ $or: [
+      { "pickup.serviceAreaId": { $in: [areaId, objectId] } },
+      { serviceAreaId: { $in: [areaId, objectId] } },
+      { "pickup.areaId": { $in: [areaId, objectId] } },
+    ] }, { projection: { _id: 1 } });
+    if (hasCollectionRequests) {
+      const updatedAt = new Date();
+      await collection.updateOne({ _id: objectId }, { $set: { isActive: false, active: false, status: "INACTIVE", updatedAt } });
+      return response.json({ message: "This area is referenced by collection requests, so it was deactivated instead of deleted.", deactivated: true });
+    }
+    await collection.deleteOne({ _id: objectId });
+    return response.json({ message: "Unused service area deleted.", deactivated: false });
+  } catch (error) {
+    console.error("Failed to delete Admin service area.", error);
+    return response.status(503).json({ message: "The service area could not be removed." });
+  }
+});
+
 app.get("/api/admin/categories", requireRole("admin"), async (_request, response) => {
   response.set("Cache-Control", "no-store");
   try {
@@ -1181,8 +1306,7 @@ app.get("/api/customer/service-areas", requireRole("customer"), async (_request,
   response.set("Cache-Control", "no-store");
 
   try {
-    const areas = await mongoClient
-      .db()
+    const areas = await mongoDatabase
       .collection("serviceAreas")
       .find(activeServiceAreaFilter)
       .project({ name: 1, areaName: 1, title: 1, label: 1, city: 1, cityName: 1, district: 1, region: 1, isActive: 1, active: 1, status: 1 })
