@@ -47,6 +47,41 @@ function categoryImageUrl(category) {
   }
 }
 
+function categoryExamples(category) {
+  const raw = category.acceptedWaste
+    ?? category.acceptedItems
+    ?? category.acceptedWasteExamples
+    ?? category.acceptedMaterials
+    ?? category.examples
+    ?? category.wasteExamples
+    ?? category.items;
+  const values = Array.isArray(raw) ? raw : typeof raw === "string" ? raw.split(/[,;\n]+/) : [];
+
+  return [...new Set(values
+    .map((item) => typeof item === "string" ? item.trim() : item && typeof item === "object"
+      ? firstText(item.name, item.label, item.title, item.example)
+      : "")
+    .filter(Boolean))];
+}
+
+function categoryPrice(category) {
+  const raw = category.pricePerKg
+    ?? category.pricePerKilogram
+    ?? category.collectionPricePerKg
+    ?? category.collectionPrice
+    ?? category.collectionFeePerKg
+    ?? category.ratePerKg
+    ?? category.price;
+  const value = raw && typeof raw === "object" ? raw.amount ?? raw.value : raw;
+  const price = typeof value === "number"
+    ? value
+    : typeof value === "string" && value.trim()
+      ? Number(value.trim().replace(/,/g, "").match(/-?\d+(?:\.\d+)?/)?.[0])
+      : null;
+
+  return typeof price === "number" && Number.isFinite(price) && price >= 0 ? price : null;
+}
+
 function toPublicCategory(category) {
   const name = firstText(category.name, category.categoryName);
   if (!name) return null;
@@ -55,9 +90,16 @@ function toPublicCategory(category) {
     id: category._id.toString(),
     slug: firstText(category.slug) || category._id.toString(),
     name,
-    description: firstText(category.shortDescription, category.description, category.details)
-      || "Learn how this material can be collected and recycled.",
+    description: firstText(category.shortDescription, category.description, category.details),
     imageUrl: categoryImageUrl(category),
+    acceptedWaste: categoryExamples(category),
+    pricePerKg: categoryPrice(category),
+    priceCurrency: firstText(
+      category.priceCurrency,
+      category.currency,
+      category.price?.currency,
+      category.collectionPrice?.currency,
+    ) || null,
   };
 }
 
@@ -199,6 +241,22 @@ app.get("/api/categories", async (_request, response) => {
         isActive: 1,
         active: 1,
         status: 1,
+        acceptedWaste: 1,
+        acceptedItems: 1,
+        acceptedWasteExamples: 1,
+        acceptedMaterials: 1,
+        examples: 1,
+        wasteExamples: 1,
+        items: 1,
+        pricePerKg: 1,
+        pricePerKilogram: 1,
+        collectionPricePerKg: 1,
+        collectionPrice: 1,
+        collectionFeePerKg: 1,
+        ratePerKg: 1,
+        price: 1,
+        priceCurrency: 1,
+        currency: 1,
       })
       .sort({ name: 1, categoryName: 1 })
       .toArray();
