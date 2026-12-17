@@ -1981,6 +1981,107 @@ app.post("/api/operator/recycling/:id/complete", requireRole("operator"), async 
   }
 });
 
+app.get("/api/admin/dashboard/overview", requireRole("admin"), async (_request, response) => {
+  response.set("Cache-Control", "no-store");
+
+  try {
+    const [users, requests] = await Promise.all([
+      mongoDatabase.collection("user").find({}).project({ role: 1 }).toArray(),
+      mongoDatabase.collection("collectionRequests").find({}).toArray(),
+    ]);
+    const stats = {
+      totalCustomers: users.filter((user) => firstText(user.role).toLowerCase() === "customer").length,
+      totalOperators: users.filter((user) => firstText(user.role).toLowerCase() === "operator").length,
+      totalCollectionRequests: requests.length,
+      pendingRequests: 0,
+      scheduledPickups: 0,
+      completedRequests: 0,
+      totalWasteCollectedKg: 0,
+      totalRecycledWasteKg: 0,
+      totalRevenue: 0,
+      currency: null,
+    };
+    const monthCount = 12;
+    const firstMonth = new Date();
+    firstMonth.setDate(1);
+    firstMonth.setHours(0, 0, 0, 0);
+    firstMonth.setMonth(firstMonth.getMonth() - (monthCount - 1));
+    const monthly = Array.from({ length: monthCount }, (_, index) => {
+      const date = new Date(firstMonth.getFullYear(), firstMonth.getMonth() + index, 1);
+      const key = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`;
+      return { key, month: date.toLocaleString("en", { month: "short" }), requests: 0, revenue: 0 };
+    });
+    const monthlyByKey = new Map(monthly.map((row) => [row.key, row]));
+    const statusCounts = new Map();
+    const categoryCounts = new Map();
+    let recycledWeightKg = 0;
+    let nonRecycledWeightKg = 0;
+    const currencies = new Set();
+
+    for (const record of requests) {
+      const status = requestStatus(record) || "unknown";
+      const normalizedStatus = status.toUpperCase().replace(/\s+/g, "_");
+      statusCounts.set(normalizedStatus, (statusCounts.get(normalizedStatus) ?? 0) + 1);
+      if (["requested", "pending", "awaiting approval", "pending approval"].includes(status)) stats.pendingRequests += 1;
+      if (["scheduled", "pickup scheduled", "confirmed"].includes(status)) stats.scheduledPickups += 1;
+      if (["completed", "done"].includes(status)) stats.completedRequests += 1;
+
+      const createdAt = requestDate(record.createdAt ?? record.requestedAt);
+      const requestsMonth = createdAt ? monthlyByKey.get(createdAt.slice(0, 7)) : null;
+      if (requestsMonth) requestsMonth.requests += 1;
+
+      const items = requestCategories(record);
+      const isCollected = ["collected", "completed", "done", "awaiting payment"].includes(status);
+      for (const item of items) {
+        const actual = optionalAmount(item.actualWeightKg);
+        categoryCounts.set(item.name, (categoryCounts.get(item.name) ?? 0) + 1);
+        if (isCollected) stats.totalWasteCollectedKg += actual ?? 0;
+        const recycling = item.recycling ?? {};
+        recycledWeightKg += optionalAmount(recycling.recyclableWeightKg, recycling.recycledWeightKg) ?? 0;
+        nonRecycledWeightKg += optionalAmount(recycling.nonRecyclableWeightKg) ?? 0;
+      }
+      if (isCollected && !items.some((item) => optionalAmount(item.actualWeightKg) !== null)) {
+        stats.totalWasteCollectedKg += optionalAmount(record.actualTotalWeightKg, record.totalWeightKg, record.collectedWeightKg, record.actualWeightKg) ?? 0;
+      }
+
+      if (isRequestPaid(record)) {
+        const amount = optionalAmount(record.amountPaid, record.paidAmount, record.totalAmountPaid, record.paymentAmount, record.feePaid, record.payment?.amount)
+          ?? optionalAmount(record.finalCollectionFee, record.finalFee, record.collectionFee, record.totalFee, record.finalAmount)
+          ?? 0;
+        stats.totalRevenue += amount;
+        const currency = firstText(record.paymentCurrency, record.currency, record.payment?.currency);
+        if (currency) currencies.add(currency);
+        const paidAt = requestDate(record.paidAt ?? record.paymentDate ?? record.payment?.paidAt ?? record.payment?.createdAt ?? record.updatedAt);
+        const revenueMonth = paidAt ? monthlyByKey.get(paidAt.slice(0, 7)) : null;
+        if (revenueMonth) revenueMonth.revenue += amount;
+      }
+    }
+
+    stats.totalRevenue = Math.round(stats.totalRevenue * 100) / 100;
+    stats.totalWasteCollectedKg = Math.round(stats.totalWasteCollectedKg * 100) / 100;
+    stats.totalRecycledWasteKg = Math.round(recycledWeightKg * 100) / 100;
+    stats.currency = currencies.size === 1 ? [...currencies][0] : null;
+    const distribution = (entries) => [...entries.entries()].map(([name, value]) => ({ name, value: Math.round(value * 100) / 100 })).sort((a, b) => b.value - a.value);
+
+    return response.json({
+      stats,
+      charts: {
+        monthlyCollectionRequests: monthly.map(({ key, month, requests: count }) => ({ key, month, requests: count })),
+        monthlyRevenue: monthly.map(({ key, month, revenue }) => ({ key, month, revenue: Math.round(revenue * 100) / 100 })),
+        wasteCategoryDistribution: distribution(categoryCounts).slice(0, 8),
+        recyclingDistribution: [
+          { name: "Recycled", value: Math.round(recycledWeightKg * 100) / 100 },
+          { name: "Non-recycled", value: Math.round(nonRecycledWeightKg * 100) / 100 },
+        ],
+        requestStatusDistribution: distribution(statusCounts),
+      },
+    });
+  } catch (error) {
+    console.error("Failed to load Admin dashboard overview.", error);
+    return response.status(503).json({ message: "The Admin dashboard is temporarily unavailable." });
+  }
+});
+
 app.get("/api/admin/requests", requireRole("admin"), async (request, response) => {
   response.set("Cache-Control", "no-store");
   try {
