@@ -132,6 +132,28 @@ function customerRequestOwnerFilter(customerId) {
   };
 }
 
+function operatorAssignmentFilter(operatorId) {
+  const operatorIds = [operatorId];
+  if (ObjectId.isValid(operatorId)) operatorIds.push(new ObjectId(operatorId));
+  const withoutOperatorId = { $or: [{ operatorId: { $exists: false } }, { operatorId: null }] };
+  const withoutAssignedOperatorId = { $or: [{ assignedOperatorId: { $exists: false } }, { assignedOperatorId: null }] };
+  const withoutAssignedOperator = { $or: [{ assignedOperator: { $exists: false } }, { assignedOperator: null }] };
+
+  return {
+    $or: [
+      { operatorId: { $in: operatorIds } },
+      { $and: [withoutOperatorId, { assignedOperatorId: { $in: operatorIds } }] },
+      { $and: [withoutOperatorId, withoutAssignedOperatorId, { assignedOperator: { $in: operatorIds } }] },
+      { $and: [withoutOperatorId, withoutAssignedOperatorId, withoutAssignedOperator, { "operator.id": { $in: operatorIds } }] },
+      { $and: [withoutOperatorId, withoutAssignedOperatorId, withoutAssignedOperator, { "operator._id": { $in: operatorIds } }] },
+      { $and: [withoutOperatorId, withoutAssignedOperatorId, withoutAssignedOperator, { "operator.userId": { $in: operatorIds } }] },
+      { $and: [withoutOperatorId, withoutAssignedOperatorId, { "assignedOperator.id": { $in: operatorIds } }] },
+      { $and: [withoutOperatorId, withoutAssignedOperatorId, { "assignedOperator._id": { $in: operatorIds } }] },
+      { $and: [withoutOperatorId, withoutAssignedOperatorId, { "assignedOperator.userId": { $in: operatorIds } }] },
+    ],
+  };
+}
+
 function requestStatusFilter(status) {
   const statusAliases = {
     REQUESTED: ["requested", "pending", "awaiting approval", "pending approval"],
@@ -1184,6 +1206,97 @@ app.get("/api/customer/dashboard/overview", requireRole("customer"), async (requ
   } catch (error) {
     console.error("Failed to load customer dashboard overview.", error);
     response.status(503).json({ message: "Your dashboard is temporarily unavailable." });
+  }
+});
+
+app.get("/api/operator/dashboard/overview", requireRole("operator"), async (request, response) => {
+  response.set("Cache-Control", "no-store");
+
+  try {
+    const records = await mongoClient.db().collection("collectionRequests")
+      .find(operatorAssignmentFilter(request.authUser.id))
+      .project({
+        requestNumber: 1, status: 1, requestStatus: 1, collectionStatus: 1,
+        items: 1, categoryName: 1, wasteCategory: 1, category: 1, wasteType: 1,
+        createdAt: 1, assignedAt: 1, operatorAssignedAt: 1, scheduledAt: 1,
+        collectedAt: 1, collectionDate: 1, pickedUpAt: 1, completedAt: 1,
+        actualTotalWeightKg: 1, totalWeightKg: 1, collectedWeightKg: 1, actualWeightKg: 1,
+      })
+      .sort({ createdAt: -1 })
+      .toArray();
+
+    const newStatuses = new Set(["assigned", "approved", "new", "new assigned", "assigned to operator"]);
+    const scheduledStatuses = new Set(["scheduled", "pickup scheduled", "confirmed"]);
+    const collectedStatuses = new Set(["collected", "picked up"]);
+    const completedStatuses = new Set(["completed", "done"]);
+    const stats = {
+      totalAssignedRequests: records.length,
+      newAssignedRequests: 0,
+      scheduledPickups: 0,
+      collectedRequests: 0,
+      completedRequests: 0,
+      totalCollectedWasteKg: 0,
+    };
+
+    const monthCount = 6;
+    const firstMonth = new Date();
+    firstMonth.setDate(1);
+    firstMonth.setHours(0, 0, 0, 0);
+    firstMonth.setMonth(firstMonth.getMonth() - (monthCount - 1));
+    const chartRows = Array.from({ length: monthCount }, (_, index) => {
+      const monthDate = new Date(firstMonth.getFullYear(), firstMonth.getMonth() + index, 1);
+      const key = `${monthDate.getFullYear()}-${String(monthDate.getMonth() + 1).padStart(2, "0")}`;
+      return { key, month: monthDate.toLocaleString("en", { month: "short" }), assigned: 0, collected: 0, completed: 0, wasteKg: 0 };
+    });
+    const rowsByMonth = new Map(chartRows.map((row) => [row.key, row]));
+    const categoryCounts = new Map();
+
+    for (const record of records) {
+      const status = requestStatus(record);
+      if (newStatuses.has(status)) stats.newAssignedRequests += 1;
+      if (scheduledStatuses.has(status)) stats.scheduledPickups += 1;
+      if (collectedStatuses.has(status)) stats.collectedRequests += 1;
+      if (completedStatuses.has(status)) stats.completedRequests += 1;
+
+      const assignedDate = requestDate(record.assignedAt ?? record.operatorAssignedAt ?? record.createdAt);
+      if (assignedDate) {
+        const assignedMonth = rowsByMonth.get(assignedDate.slice(0, 7));
+        if (assignedMonth) assignedMonth.assigned += 1;
+      }
+
+      for (const category of requestCategories(record)) {
+        categoryCounts.set(category.name, (categoryCounts.get(category.name) ?? 0) + 1);
+      }
+
+      const isCollected = collectedStatuses.has(status) || completedStatuses.has(status);
+      if (!isCollected) continue;
+      const itemWeights = Array.isArray(record.items)
+        ? record.items.map((item) => optionalAmount(item?.actualWeightKg, item?.collectedWeightKg)).filter((weight) => weight !== null)
+        : [];
+      const weight = optionalAmount(record.actualTotalWeightKg, record.totalWeightKg, record.collectedWeightKg, record.actualWeightKg)
+        ?? (itemWeights.length ? itemWeights.reduce((total, itemWeight) => total + itemWeight, 0) : 0);
+      stats.totalCollectedWasteKg += weight;
+
+      const collectionDate = requestDate(record.collectedAt ?? record.collectionDate ?? record.pickedUpAt ?? record.completedAt ?? record.createdAt);
+      if (collectionDate) {
+        const collectionMonth = rowsByMonth.get(collectionDate.slice(0, 7));
+        if (collectionMonth) {
+          if (collectedStatuses.has(status)) collectionMonth.collected += 1;
+          if (completedStatuses.has(status)) collectionMonth.completed += 1;
+          collectionMonth.wasteKg += weight;
+        }
+      }
+    }
+
+    const categoryDistribution = [...categoryCounts.entries()]
+      .map(([name, value]) => ({ name, value }))
+      .sort((a, b) => b.value - a.value)
+      .slice(0, 7);
+
+    return response.json({ stats, charts: { collectionStatistics: chartRows, wasteCategoryDistribution: categoryDistribution, collectedWasteByMonth: chartRows.map(({ key, month, wasteKg }) => ({ key, month, wasteKg })) } });
+  } catch (error) {
+    console.error("Failed to load operator dashboard overview.", error);
+    return response.status(503).json({ message: "Your operator dashboard is temporarily unavailable." });
   }
 });
 
