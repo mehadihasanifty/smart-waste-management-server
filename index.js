@@ -1,4 +1,5 @@
 import "dotenv/config";
+import { randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import cors from "cors";
 import express from "express";
@@ -747,8 +748,10 @@ app.post("/api/payments/stripe/webhook", express.raw({ type: "application/json" 
   try {
     if (["checkout.session.completed", "checkout.session.async_payment_succeeded"].includes(event.type)) {
       await finalizeStripeCheckoutSession(event.data.object);
-    } else if (event.type === "checkout.session.async_payment_failed") {
-      await markStripeCheckoutFailed(event.data.object);
+    } else if (event.type === "checkout.session.async_payment_failed" || event.type === "payment_intent.payment_failed") {
+      await markStripeCheckoutFailed(event.data.object, "FAILED");
+    } else if (event.type === "checkout.session.expired") {
+      await markStripeCheckoutFailed(event.data.object, "CANCELLED");
     }
     return response.json({ received: true });
   } catch (error) {
@@ -1810,9 +1813,11 @@ app.post("/api/customer/payments/checkout", requireRole("customer"), async (requ
   if (!ObjectId.isValid(requestId)) return response.status(400).json({ message: "Choose a valid collection request to pay." });
   if (!stripeClient) return response.status(503).json({ message: "The Stripe payment gateway is not configured on the server." });
 
+  const ownerFilter = customerRequestOwnerFilter(request.authUser.id);
+  const collection = mongoDatabase.collection("collectionRequests");
+  let checkoutLockToken = "";
   try {
-    const ownerFilter = customerRequestOwnerFilter(request.authUser.id);
-    const record = await mongoDatabase.collection("collectionRequests").findOne({ $and: [ownerFilter, { _id: new ObjectId(requestId) }] });
+    let record = await collection.findOne({ $and: [ownerFilter, { _id: new ObjectId(requestId) }] });
     if (!record) return response.status(404).json({ message: "Collection request not found." });
     if (requestStatus(record) !== "awaiting payment") return response.status(409).json({ message: "Payment is available only after the Operator confirms the final fee." });
     if (isRequestPaid(record)) return response.status(409).json({ message: "This collection request has already been paid." });
@@ -1826,16 +1831,69 @@ app.post("/api/customer/payments/checkout", requireRole("customer"), async (requ
     if (existingSessionId) {
       try {
         const existingSession = await stripeClient.checkout.sessions.retrieve(existingSessionId);
+        if (existingSession.payment_status === "paid") {
+          await finalizeStripeCheckoutSession(existingSession, request.authUser.id);
+          return response.status(409).json({ message: "Payment has already been verified. Refresh this request to see the updated status." });
+        }
         if (existingSession.status === "open" && existingSession.url) {
           return response.json({ url: existingSession.url, sessionId: existingSession.id });
         }
+        if (existingSession.status === "complete") {
+          return response.status(409).json({ message: "Stripe is still processing this payment. Please refresh the request before starting another attempt." });
+        }
       } catch (lookupError) {
-        console.warn("An earlier Stripe Checkout session could not be reused; creating a fresh session.", lookupError instanceof Error ? lookupError.message : "Unknown Stripe error");
+        if (lookupError?.code !== "resource_missing") throw lookupError;
+        console.warn("The previous Stripe Checkout session no longer exists; creating a fresh session.");
+      }
+    }
+
+    // Reserve one session creation at a time per request. This prevents two rapid
+    // clicks or concurrent tabs from creating payable sessions for one fee.
+    checkoutLockToken = randomUUID();
+    const now = new Date();
+    const reservation = await collection.updateOne({
+      $and: [
+        ownerFilter,
+        { _id: record._id },
+        requestStatusFilter("AWAITING_PAYMENT"),
+        { $or: [{ paymentStatus: { $in: [/^unpaid$/i, /^pending$/i, /^failed$/i, /^cancelled$/i, /^canceled$/i] } }, { paymentStatus: { $exists: false } }] },
+        { $or: [{ paymentCheckoutLockExpiresAt: { $exists: false } }, { paymentCheckoutLockExpiresAt: { $lte: now } }] },
+      ],
+    }, {
+      $set: { paymentCheckoutLockToken: checkoutLockToken, paymentCheckoutLockExpiresAt: new Date(now.getTime() + 5 * 60 * 1000) },
+      $inc: { paymentCheckoutAttempt: 1 },
+    });
+    if (!reservation.matchedCount) {
+      checkoutLockToken = "";
+      return response.status(409).json({ message: "A secure payment session is already being prepared or this request has already been paid. Please refresh and try again." });
+    }
+
+    record = await collection.findOne({ $and: [ownerFilter, { _id: record._id, paymentCheckoutLockToken: checkoutLockToken }] });
+    if (!record) throw new Error("The payment session reservation expired. Please try again.");
+    const currentSessionId = firstText(record.paymentCheckoutSessionId, record.payment?.checkoutSessionId);
+    if (currentSessionId && currentSessionId !== existingSessionId) {
+      let latestSession = null;
+      try {
+        latestSession = await stripeClient.checkout.sessions.retrieve(currentSessionId);
+      } catch (lookupError) {
+        if (lookupError?.code !== "resource_missing") throw lookupError;
+      }
+      if (latestSession?.status === "open" && latestSession.url) {
+        await collection.updateOne({ _id: record._id, paymentCheckoutLockToken: checkoutLockToken }, { $unset: { paymentCheckoutLockToken: "", paymentCheckoutLockExpiresAt: "" } });
+        checkoutLockToken = "";
+        return response.json({ url: latestSession.url, sessionId: latestSession.id });
+      }
+      if (latestSession?.status === "complete") {
+        await collection.updateOne({ _id: record._id, paymentCheckoutLockToken: checkoutLockToken }, { $unset: { paymentCheckoutLockToken: "", paymentCheckoutLockExpiresAt: "" } });
+        checkoutLockToken = "";
+        if (latestSession.payment_status === "paid") await finalizeStripeCheckoutSession(latestSession, request.authUser.id);
+        return response.status(409).json({ message: "Stripe is still processing this payment. Please refresh the request before starting another attempt." });
       }
     }
 
     const requestNumber = firstText(record.requestNumber, record.referenceNumber, record.trackingId) || String(record._id);
-    const metadata = { requestId: String(record._id), customerId: request.authUser.id, requestNumber };
+    const paymentAttempt = Number(record.paymentCheckoutAttempt) || 1;
+    const metadata = { requestId: String(record._id), customerId: request.authUser.id, requestNumber, paymentAttempt: String(paymentAttempt) };
     const appUrl = frontendUrl.replace(/\/+$/, "");
     const session = await stripeClient.checkout.sessions.create({
       mode: "payment",
@@ -1853,19 +1911,31 @@ app.post("/api/customer/payments/checkout", requireRole("customer"), async (requ
       metadata,
       payment_intent_data: { metadata },
       success_url: `${appUrl}/dashboard/payments/return?session_id={CHECKOUT_SESSION_ID}&request_id=${encodeURIComponent(String(record._id))}`,
-      cancel_url: `${appUrl}/dashboard/requests/${encodeURIComponent(String(record._id))}?payment=cancelled`,
-    }, { idempotencyKey: `collection-checkout:${record._id}:${record.finalFeeConfirmedAt ? new Date(record.finalFeeConfirmedAt).getTime() : amountMinor}:${existingSessionId || "initial"}` });
+      cancel_url: `${appUrl}/dashboard/payments/return?cancelled=1&request_id=${encodeURIComponent(String(record._id))}`,
+    }, { idempotencyKey: `collection-checkout:${record._id}:${record.finalFeeConfirmedAt ? new Date(record.finalFeeConfirmedAt).getTime() : amountMinor}:${paymentAttempt}` });
 
-    if (!session.url) return response.status(502).json({ message: "Stripe did not return a checkout link. Please try again." });
-    const saved = await mongoDatabase.collection("collectionRequests").updateOne({
-      $and: [ownerFilter, { _id: record._id }, requestStatusFilter("AWAITING_PAYMENT"), { paymentStatus: { $nin: ["PAID", "paid"] } }],
-    }, { $set: { paymentCheckoutSessionId: session.id, paymentCheckoutCreatedAt: new Date(), updatedAt: new Date() } });
+    if (!session.url) {
+      await collection.updateOne({ _id: record._id, paymentCheckoutLockToken: checkoutLockToken }, { $unset: { paymentCheckoutLockToken: "", paymentCheckoutLockExpiresAt: "" } });
+      checkoutLockToken = "";
+      return response.status(502).json({ message: "Stripe did not return a checkout link. Please try again." });
+    }
+    const saved = await collection.updateOne({
+      $and: [ownerFilter, { _id: record._id, paymentCheckoutLockToken: checkoutLockToken }, requestStatusFilter("AWAITING_PAYMENT"), { paymentStatus: { $nin: ["PAID", "paid"] } }],
+    }, {
+      $set: { paymentCheckoutSessionId: session.id, paymentCheckoutCreatedAt: new Date(), paymentStatus: "PENDING", updatedAt: new Date() },
+      $unset: { paymentCheckoutLockToken: "", paymentCheckoutLockExpiresAt: "" },
+    });
     if (!saved.matchedCount) {
       await stripeClient.checkout.sessions.expire(session.id).catch(() => {});
+      checkoutLockToken = "";
       return response.status(409).json({ message: "The request changed before checkout was prepared. Refresh the request and try again." });
     }
+    checkoutLockToken = "";
     return response.json({ url: session.url, sessionId: session.id });
   } catch (error) {
+    if (checkoutLockToken) {
+      await collection.updateOne({ _id: new ObjectId(requestId), paymentCheckoutLockToken: checkoutLockToken }, { $unset: { paymentCheckoutLockToken: "", paymentCheckoutLockExpiresAt: "" } }).catch(() => {});
+    }
     console.error("Failed to create a Stripe collection payment session.", error);
     return response.status(503).json({ message: error instanceof Error && error.message.includes("Stripe") ? error.message : "The payment session could not be created right now. Please try again." });
   }
@@ -2967,9 +3037,10 @@ function paymentWorkflowError(statusCode, message) {
 }
 
 async function saveStripePaymentHistory(paymentRecord) {
+  const { createdAt = new Date(), ...fields } = paymentRecord;
   await mongoDatabase.collection("payments").updateOne(
     { _id: paymentRecord.stripeCheckoutSessionId },
-    { $setOnInsert: { ...paymentRecord, _id: paymentRecord.stripeCheckoutSessionId } },
+    { $set: { ...fields, updatedAt: new Date() }, $setOnInsert: { _id: paymentRecord.stripeCheckoutSessionId, createdAt } },
     { upsert: true },
   );
 }
@@ -3103,13 +3174,49 @@ async function finalizeStripeCheckoutSession(session, expectedCustomerId = null)
   return { paid: true, requestId: String(record._id), requestNumber, notificationsSaved };
 }
 
-async function markStripeCheckoutFailed(session) {
+async function markStripeCheckoutFailed(session, paymentStatus = "FAILED") {
   const requestId = firstText(session?.metadata?.requestId);
   const customerId = firstText(session?.metadata?.customerId);
-  if (!ObjectId.isValid(requestId) || !customerId || !session?.id) return;
-  await mongoDatabase.collection("collectionRequests").updateOne({
-    $and: [customerRequestOwnerFilter(customerId), { _id: new ObjectId(requestId), paymentCheckoutSessionId: session.id }, requestStatusFilter("AWAITING_PAYMENT")],
-  }, { $set: { paymentStatus: "FAILED", updatedAt: new Date() } });
+  if (!ObjectId.isValid(requestId) || !customerId) return;
+  const attempt = Number(session?.metadata?.paymentAttempt);
+  const paymentIdentityFilter = Number.isSafeInteger(attempt) && attempt > 0
+    ? { paymentCheckoutAttempt: attempt }
+    : session?.id ? { paymentCheckoutSessionId: session.id } : null;
+  if (!paymentIdentityFilter) return;
+
+  const collection = mongoDatabase.collection("collectionRequests");
+  const ownerFilter = customerRequestOwnerFilter(customerId);
+  const record = await collection.findOne({
+    $and: [ownerFilter, { _id: new ObjectId(requestId) }, paymentIdentityFilter, requestStatusFilter("AWAITING_PAYMENT"), { paymentStatus: { $nin: ["PAID", "paid"] } }],
+  });
+  if (!record) return;
+
+  const sessionId = firstText(session?.id, record.paymentCheckoutSessionId);
+  const paymentIntentId = typeof session?.payment_intent === "string" ? session.payment_intent : session?.id;
+  const saved = await collection.updateOne({
+    $and: [ownerFilter, { _id: record._id }, paymentIdentityFilter, requestStatusFilter("AWAITING_PAYMENT"), { paymentStatus: { $nin: ["PAID", "paid"] } }],
+  }, { $set: { paymentStatus, updatedAt: new Date() } });
+  if (!saved.matchedCount || !sessionId) return;
+
+  const amount = optionalAmount(record.finalCollectionFee, record.finalFee, record.collectionFee, record.totalFee, record.finalAmount);
+  const currency = (firstText(record.finalCollectionFeeCurrency, record.currency, record.paymentCurrency) || "BDT").toUpperCase();
+  await saveStripePaymentHistory({
+    requestId: String(record._id),
+    requestNumber: firstText(record.requestNumber, record.referenceNumber, record.trackingId) || String(record._id),
+    customerId,
+    stripeCheckoutSessionId: sessionId,
+    stripePaymentIntentId: paymentIntentId || null,
+    transactionId: paymentIntentId || sessionId,
+    paymentMethod: "card",
+    method: "card",
+    provider: "Stripe",
+    amount: typeof amount === "number" ? amount : null,
+    currency,
+    status: paymentStatus,
+    paymentStatus,
+    paymentDate: new Date(),
+    createdAt: new Date(),
+  });
 }
 
 app.get("/api/notifications", requireAuth, async (request, response) => {
