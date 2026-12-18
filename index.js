@@ -8,6 +8,7 @@ import { mongodbAdapter } from "better-auth/adapters/mongodb";
 import { toNodeHandler } from "better-auth/node";
 import { GridFSBucket, MongoClient, ObjectId } from "mongodb";
 import multer from "multer";
+import Stripe from "stripe";
 
 function requiredEnv(name) {
   const value = process.env[name];
@@ -129,8 +130,8 @@ function isRequestPaid(record) {
 }
 
 function requestBucket(status) {
-  if (["pending", "requested", "awaiting approval", "pending approval"].includes(status)) return "pending";
-  if (["scheduled", "pickup scheduled", "confirmed", "assigned", "approved", "in progress"].includes(status)) return "scheduled";
+  if (["pending", "requested", "awaiting approval", "pending approval", "awaiting payment"].includes(status)) return "pending";
+  if (["scheduled", "pickup scheduled", "confirmed", "assigned", "approved", "in progress", "paid"].includes(status)) return "scheduled";
   if (["completed", "collected", "done"].includes(status)) return "completed";
   return "other";
 }
@@ -179,6 +180,8 @@ function requestStatusFilter(status) {
     SCHEDULED: ["scheduled", "pickup scheduled", "confirmed", "assigned"],
     IN_PROGRESS: ["in progress", "collection started", "picked up"],
     COLLECTED: ["collected", "done"],
+    AWAITING_PAYMENT: ["awaiting payment"],
+    PAID: ["paid"],
     COMPLETED: ["completed"],
     CANCELLED: ["cancelled", "canceled"],
     REJECTED: ["rejected", "declined"],
@@ -330,7 +333,10 @@ function toCustomerRequestDetails(request, operator = null) {
     approvedAt: requestDate(request.approvedAt ?? request.approvalDate),
     scheduledAt: requestDate(request.scheduledAt ?? request.scheduledDate ?? pickup.scheduledDate),
     collectionStartedAt: requestDate(request.collectionStartedAt ?? request.pickedUpAt),
-    completedAt: requestDate(request.completedAt ?? request.completedDate ?? request.collectionDate),
+    collectedAt: requestDate(request.collectedAt ?? request.collectionDate),
+    finalFeeConfirmedAt: requestDate(request.finalFeeConfirmedAt),
+    paidAt: requestDate(request.paidAt ?? request.payment?.paidAt ?? request.paymentDate),
+    completedAt: requestDate(request.completedAt ?? request.completedDate),
     cancelledAt: requestDate(request.cancelledAt ?? request.canceledAt),
     categories: requestCategories(request),
     actualTotalWeightKg: optionalAmount(request.actualTotalWeightKg, request.totalWeightKg, request.collectedWeightKg, request.actualWeightKg)
@@ -529,6 +535,8 @@ const apiJwtAudience = "greenloop-api";
 const googleClientId = process.env.GOOGLE_CLIENT_ID;
 const googleClientSecret = process.env.GOOGLE_CLIENT_SECRET;
 const frontendUrl = process.env.FRONTEND_URL ?? "http://localhost:3000";
+const stripeClient = process.env.STRIPE_SECRET_KEY ? new Stripe(process.env.STRIPE_SECRET_KEY) : null;
+const stripeWebhookSecret = process.env.STRIPE_WEBHOOK_SECRET ?? "";
 
 const auth = betterAuth({
   appName: "Greenloop",
@@ -598,10 +606,7 @@ const auth = betterAuth({
       create: {
         before: async (user) => {
           const selectedRole = typeof user.role === "string" ? user.role.toLowerCase() : "customer";
-          const adminCreatedOperator = selectedRole === "operator"
-            && typeof user.operatorCreatedBy === "string"
-            && user.operatorCreatedBy.trim().length > 0;
-          if (selectedRole !== "customer" && !adminCreatedOperator) return false;
+          if (!["customer", "operator"].includes(selectedRole)) return false;
           if (!isAllowedProfileImage(user.image)) return false;
           return { data: { ...user, role: selectedRole, isActive: true } };
         },
@@ -724,6 +729,33 @@ app.use(
     allowedHeaders: ["Content-Type", "Authorization"],
   }),
 );
+
+// Stripe requires the untouched raw request body to validate webhook signatures.
+app.post("/api/payments/stripe/webhook", express.raw({ type: "application/json" }), async (request, response) => {
+  if (!stripeClient || !stripeWebhookSecret) return response.status(503).send("Stripe webhooks are not configured.");
+  const signature = request.get("stripe-signature");
+  if (!signature || !Buffer.isBuffer(request.body)) return response.status(400).send("Invalid Stripe webhook request.");
+
+  let event;
+  try {
+    event = stripeClient.webhooks.constructEvent(request.body, signature, stripeWebhookSecret);
+  } catch (error) {
+    console.error("Stripe webhook signature verification failed.", error);
+    return response.status(400).send("Invalid Stripe webhook signature.");
+  }
+
+  try {
+    if (["checkout.session.completed", "checkout.session.async_payment_succeeded"].includes(event.type)) {
+      await finalizeStripeCheckoutSession(event.data.object);
+    } else if (event.type === "checkout.session.async_payment_failed") {
+      await markStripeCheckoutFailed(event.data.object);
+    }
+    return response.json({ received: true });
+  } catch (error) {
+    console.error("Stripe payment webhook processing failed.", error);
+    return response.status(500).send("Payment webhook processing failed.");
+  }
+});
 
 // Better Auth must receive the untouched request body before express.json().
 app.all("/api/auth/*splat", toNodeHandler(auth));
@@ -1564,7 +1596,7 @@ app.get("/api/customer/collection-requests", requireRole("customer"), async (req
     const ownerFilter = customerRequestOwnerFilter(request.authUser.id);
     const search = typeof request.query.search === "string" ? request.query.search.trim().slice(0, 100) : "";
     const requestedStatus = typeof request.query.status === "string" ? request.query.status.trim().toUpperCase() : "ALL";
-    const allowedStatuses = new Set(["ALL", "REQUESTED", "APPROVED", "SCHEDULED", "IN_PROGRESS", "COLLECTED", "COMPLETED", "CANCELLED", "REJECTED"]);
+    const allowedStatuses = new Set(["ALL", "REQUESTED", "APPROVED", "SCHEDULED", "IN_PROGRESS", "COLLECTED", "AWAITING_PAYMENT", "PAID", "COMPLETED", "CANCELLED", "REJECTED"]);
     if (!allowedStatuses.has(requestedStatus)) {
       return response.status(400).json({ message: "Choose a valid request status filter." });
     }
@@ -1583,8 +1615,7 @@ app.get("/api/customer/collection-requests", requireRole("customer"), async (req
     if (requestedStatus !== "ALL") filters.push(requestStatusFilter(requestedStatus));
 
     const sortOrder = request.query.sort === "oldest" ? 1 : -1;
-    const records = await mongoClient
-      .db()
+    const records = await mongoDatabase
       .collection("collectionRequests")
       .find({ $and: filters })
       .project({
@@ -1773,14 +1804,97 @@ app.get("/api/customer/payments", requireRole("customer"), async (request, respo
   }
 });
 
+app.post("/api/customer/payments/checkout", requireRole("customer"), async (request, response) => {
+  response.set("Cache-Control", "no-store");
+  const requestId = typeof request.body?.requestId === "string" ? request.body.requestId.trim() : "";
+  if (!ObjectId.isValid(requestId)) return response.status(400).json({ message: "Choose a valid collection request to pay." });
+  if (!stripeClient) return response.status(503).json({ message: "The Stripe payment gateway is not configured on the server." });
+
+  try {
+    const ownerFilter = customerRequestOwnerFilter(request.authUser.id);
+    const record = await mongoDatabase.collection("collectionRequests").findOne({ $and: [ownerFilter, { _id: new ObjectId(requestId) }] });
+    if (!record) return response.status(404).json({ message: "Collection request not found." });
+    if (requestStatus(record) !== "awaiting payment") return response.status(409).json({ message: "Payment is available only after the Operator confirms the final fee." });
+    if (isRequestPaid(record)) return response.status(409).json({ message: "This collection request has already been paid." });
+
+    const amount = optionalAmount(record.finalCollectionFee, record.finalFee, record.collectionFee, record.totalFee, record.finalAmount);
+    const currency = firstText(record.finalCollectionFeeCurrency, record.currency, record.paymentCurrency) || "BDT";
+    const amountMinor = stripeMinorUnitAmount(amount, currency);
+    if (amountMinor === null || amountMinor < 1) return response.status(409).json({ message: "The confirmed final fee is missing or too small to pay online." });
+
+    const existingSessionId = firstText(record.paymentCheckoutSessionId, record.payment?.checkoutSessionId);
+    if (existingSessionId) {
+      try {
+        const existingSession = await stripeClient.checkout.sessions.retrieve(existingSessionId);
+        if (existingSession.status === "open" && existingSession.url) {
+          return response.json({ url: existingSession.url, sessionId: existingSession.id });
+        }
+      } catch (lookupError) {
+        console.warn("An earlier Stripe Checkout session could not be reused; creating a fresh session.", lookupError instanceof Error ? lookupError.message : "Unknown Stripe error");
+      }
+    }
+
+    const requestNumber = firstText(record.requestNumber, record.referenceNumber, record.trackingId) || String(record._id);
+    const metadata = { requestId: String(record._id), customerId: request.authUser.id, requestNumber };
+    const appUrl = frontendUrl.replace(/\/+$/, "");
+    const session = await stripeClient.checkout.sessions.create({
+      mode: "payment",
+      payment_method_types: ["card"],
+      customer_email: request.authUser.email || undefined,
+      client_reference_id: String(record._id),
+      line_items: [{
+        quantity: 1,
+        price_data: {
+          currency: currency.toLowerCase(),
+          unit_amount: amountMinor,
+          product_data: { name: `Waste collection ${requestNumber}`, description: "Final collection fee calculated from the Operator's actual weights and saved category prices." },
+        },
+      }],
+      metadata,
+      payment_intent_data: { metadata },
+      success_url: `${appUrl}/dashboard/payments/return?session_id={CHECKOUT_SESSION_ID}&request_id=${encodeURIComponent(String(record._id))}`,
+      cancel_url: `${appUrl}/dashboard/requests/${encodeURIComponent(String(record._id))}?payment=cancelled`,
+    }, { idempotencyKey: `collection-checkout:${record._id}:${record.finalFeeConfirmedAt ? new Date(record.finalFeeConfirmedAt).getTime() : amountMinor}:${existingSessionId || "initial"}` });
+
+    if (!session.url) return response.status(502).json({ message: "Stripe did not return a checkout link. Please try again." });
+    const saved = await mongoDatabase.collection("collectionRequests").updateOne({
+      $and: [ownerFilter, { _id: record._id }, requestStatusFilter("AWAITING_PAYMENT"), { paymentStatus: { $nin: ["PAID", "paid"] } }],
+    }, { $set: { paymentCheckoutSessionId: session.id, paymentCheckoutCreatedAt: new Date(), updatedAt: new Date() } });
+    if (!saved.matchedCount) {
+      await stripeClient.checkout.sessions.expire(session.id).catch(() => {});
+      return response.status(409).json({ message: "The request changed before checkout was prepared. Refresh the request and try again." });
+    }
+    return response.json({ url: session.url, sessionId: session.id });
+  } catch (error) {
+    console.error("Failed to create a Stripe collection payment session.", error);
+    return response.status(503).json({ message: error instanceof Error && error.message.includes("Stripe") ? error.message : "The payment session could not be created right now. Please try again." });
+  }
+});
+
+app.post("/api/customer/payments/verify", requireRole("customer"), async (request, response) => {
+  response.set("Cache-Control", "no-store");
+  const sessionId = typeof request.body?.sessionId === "string" ? request.body.sessionId.trim() : "";
+  if (!sessionId || sessionId.length > 255) return response.status(400).json({ message: "A valid checkout session is required." });
+  if (!stripeClient) return response.status(503).json({ message: "The Stripe payment gateway is not configured on the server." });
+  try {
+    const session = await stripeClient.checkout.sessions.retrieve(sessionId);
+    const result = await finalizeStripeCheckoutSession(session, request.authUser.id);
+    if (!result.paid) return response.status(202).json({ ...result, message: "Payment is still being confirmed. Please check again in a moment." });
+    return response.json({ ...result, message: "Payment verified and recorded successfully." });
+  } catch (error) {
+    const status = Number.isInteger(error?.statusCode) ? error.statusCode : 503;
+    if (status >= 500) console.error("Failed to verify a Customer Stripe payment.", error);
+    return response.status(status).json({ message: error instanceof Error ? error.message : "The payment could not be verified right now." });
+  }
+});
+
 app.get("/api/customer/dashboard/overview", requireRole("customer"), async (request, response) => {
   response.set("Cache-Control", "no-store");
 
   try {
     const customerFilter = customerRequestOwnerFilter(request.authUser.id);
     // Customer requests use the shared collectionRequests collection; the owner filter comes only from the verified JWT.
-    const records = await mongoClient
-      .db()
+    const records = await mongoDatabase
       .collection("collectionRequests")
       .find(customerFilter)
       .project({
@@ -2133,7 +2247,7 @@ app.patch("/api/operator/requests/:id/schedule", requireRole("operator"), async 
   try {
     const database = mongoDatabase;
     const ownedRequestFilter = { $and: [operatorAssignmentFilter(request.authUser.id), { _id: new ObjectId(requestId) }] };
-    const record = await database.collection("collectionRequests").findOne(ownedRequestFilter, { projection: { status: 1, requestStatus: 1, collectionStatus: 1 } });
+    const record = await database.collection("collectionRequests").findOne(ownedRequestFilter);
     if (!record) return response.status(404).json({ message: "Assigned request not found." });
     if (!["approved", "assigned", "scheduled", "pickup scheduled", "confirmed"].includes(requestStatus(record))) {
       return response.status(409).json({ message: "This request cannot be scheduled in its current status. It must be approved and assigned first." });
@@ -2153,7 +2267,25 @@ app.patch("/api/operator/requests/:id/schedule", requireRole("operator"), async 
       },
     });
     if (!result.matchedCount) return response.status(409).json({ message: "The request status changed. Refresh and try scheduling again." });
-    return response.json({ message: "Pickup schedule saved.", status: "SCHEDULED", scheduledDate: parsedDate.toISOString(), scheduledTimeSlot: pickupTimeSlot });
+    const customerId = firstText(record.customerId, record.userId, record.customer_id, record.customer?.userId, record.customer?.id, record.customer?._id?.toString?.());
+    const requestNumber = firstText(record.requestNumber, record.referenceNumber, record.trackingId) || String(record._id);
+    let notificationsSaved = true;
+    try {
+      await insertInAppNotifications([{
+        userId: customerId,
+        recipientRole: "customer",
+        type: "PICKUP_SCHEDULED",
+        title: "Pickup schedule confirmed",
+        message: `Request ${requestNumber} is scheduled for ${confirmedPickupDate} (${pickupTimeSlot}).`,
+        requestId: String(record._id),
+        requestNumber,
+        href: `/dashboard/requests/${record._id}`,
+      }]);
+    } catch (notificationError) {
+      notificationsSaved = false;
+      console.error("Pickup was scheduled, but the Customer notification could not be saved.", notificationError);
+    }
+    return response.json({ message: notificationsSaved ? "Pickup schedule saved and Customer notified." : "Pickup schedule saved, but the Customer notification could not be saved.", status: "SCHEDULED", scheduledDate: parsedDate.toISOString(), scheduledTimeSlot: pickupTimeSlot, notificationsSaved });
   } catch (error) {
     console.error("Failed to save operator pickup schedule.", error);
     return response.status(503).json({ message: "The pickup schedule could not be saved right now." });
@@ -2326,9 +2458,7 @@ app.post("/api/operator/requests/:id/confirm-final-fee", requireRole("operator")
   try {
     const database = mongoDatabase;
     const ownerFilter = { $and: [operatorAssignmentFilter(request.authUser.id), { _id: new ObjectId(requestId) }] };
-    const record = await database.collection("collectionRequests").findOne(ownerFilter, {
-      projection: { status: 1, requestStatus: 1, collectionStatus: 1, items: 1 },
-    });
+    const record = await database.collection("collectionRequests").findOne(ownerFilter);
     if (!record) return response.status(404).json({ message: "Assigned request not found." });
     if (requestStatus(record) !== "collected") {
       return response.status(409).json({ message: "Record the actual collection before confirming its final fee." });
@@ -2359,12 +2489,32 @@ app.post("/api/operator/requests/:id/confirm-final-fee", requireRole("operator")
     });
     if (!result.matchedCount) return response.status(409).json({ message: "The request status changed before the final fee was confirmed. Refresh and try again." });
 
+    const customerId = firstText(record.customerId, record.userId, record.customer_id, record.customer?.userId, record.customer?.id, record.customer?._id?.toString?.());
+    const requestNumber = firstText(record.requestNumber, record.referenceNumber, record.trackingId) || String(record._id);
+    let notificationsSaved = true;
+    try {
+      await insertInAppNotifications([{
+        userId: customerId,
+        recipientRole: "customer",
+        type: "FINAL_FEE_READY",
+        title: "Final collection fee is ready",
+        message: `The final fee for request ${requestNumber} is ${feeCalculation.amount} ${feeCalculation.currency || ""}. You can now pay securely online.`,
+        requestId: String(record._id),
+        requestNumber,
+        href: `/dashboard/requests/${record._id}`,
+      }]);
+    } catch (notificationError) {
+      notificationsSaved = false;
+      console.error("Final fee was saved, but the Customer notification could not be saved.", notificationError);
+    }
+
     return response.json({
-      message: "Final fee confirmed and sent to the Customer for payment.",
+      message: notificationsSaved ? "Final fee confirmed and the Customer was notified." : "Final fee confirmed, but the Customer notification could not be saved.",
       status: "AWAITING_PAYMENT",
       finalCollectionFee: feeCalculation.amount,
       finalCollectionFeeByCurrency: feeCalculation.byCurrency,
       currency: feeCalculation.currency,
+      notificationsSaved,
     });
   } catch (error) {
     console.error("Failed to confirm operator final fee.", error);
@@ -2432,7 +2582,7 @@ app.post("/api/operator/recycling/:id", requireRole("operator"), async (request,
     const record = await database.collection("collectionRequests").findOne(ownerFilter);
     if (!record) return response.status(404).json({ message: "Assigned request not found." });
     if (!isRequestPaid(record)) return response.status(409).json({ message: "Recycling details can be recorded only after successful payment." });
-    if (requestStatus(record) !== "awaiting payment") return response.status(409).json({ message: "This request is no longer open for recycling updates." });
+    if (requestStatus(record) !== "paid") return response.status(409).json({ message: "This request is no longer open for recycling updates." });
 
     const savedItems = Array.isArray(record.items) ? record.items : [];
     if (!savedItems.length || savedItems.length !== submittedItems.length) {
@@ -2497,7 +2647,7 @@ app.post("/api/operator/recycling/:id", requireRole("operator"), async (request,
     }
 
     const result = await database.collection("collectionRequests").updateOne({
-      $and: [ownerFilter, operatorStatusFilter(["AWAITING_PAYMENT"])],
+      $and: [ownerFilter, operatorStatusFilter(["PAID"])],
     }, {
       $set: {
         items: updatedItems,
@@ -2531,12 +2681,30 @@ app.post("/api/operator/recycling/:id/complete", requireRole("operator"), async 
     }
     const completedAt = new Date();
     const result = await database.collection("collectionRequests").updateOne({
-      $and: [ownerFilter, operatorStatusFilter(["AWAITING_PAYMENT"])],
+      $and: [ownerFilter, operatorStatusFilter(["PAID"])],
     }, {
       $set: { status: "COMPLETED", processingStatus: "PROCESSED", completedAt, completedBy: request.authUser.id, updatedAt: completedAt },
     });
     if (!result.matchedCount) return response.status(409).json({ message: "The request changed before it could be completed. Refresh and try again." });
-    return response.json({ message: "All categories are processed. The request is now complete.", status: "COMPLETED" });
+    const customerId = firstText(record.customerId, record.userId, record.customer_id, record.customer?.userId, record.customer?.id, record.customer?._id?.toString?.());
+    const requestNumber = firstText(record.requestNumber, record.referenceNumber, record.trackingId) || String(record._id);
+    let notificationsSaved = true;
+    try {
+      await insertInAppNotifications([{
+        userId: customerId,
+        recipientRole: "customer",
+        type: "REQUEST_COMPLETED",
+        title: "Collection and recycling completed",
+        message: `Request ${requestNumber} is complete. Recycling details are now available in your request summary.`,
+        requestId: String(record._id),
+        requestNumber,
+        href: `/dashboard/requests/${record._id}`,
+      }]);
+    } catch (notificationError) {
+      notificationsSaved = false;
+      console.error("Collection was completed, but the Customer notification could not be saved.", notificationError);
+    }
+    return response.json({ message: notificationsSaved ? "All categories are processed, the request is complete, and the Customer was notified." : "The request is complete, but the Customer notification could not be saved.", status: "COMPLETED", notificationsSaved });
   } catch (error) {
     console.error("Failed to complete operator recycling request.", error);
     return response.status(503).json({ message: "The request could not be completed right now." });
@@ -2778,6 +2946,170 @@ async function insertInAppNotifications(notifications) {
   const now = new Date();
   await mongoDatabase.collection("notifications").insertMany(rows.map((item) => ({ ...item, isRead: false, readAt: null, createdAt: now })));
   return true;
+}
+
+function stripeMinorUnitScale(currency) {
+  const zeroDecimalCurrencies = new Set(["bif", "clp", "djf", "gnf", "jpy", "kmf", "krw", "mga", "pyg", "rwf", "ugx", "vnd", "vuv", "xaf", "xof", "xpf"]);
+  return zeroDecimalCurrencies.has(currency.toLowerCase()) ? 1 : 100;
+}
+
+function stripeMinorUnitAmount(amount, currency) {
+  if (typeof amount !== "number" || !Number.isFinite(amount) || amount < 0) return null;
+  const scale = stripeMinorUnitScale(currency);
+  const minor = Math.round((amount + Number.EPSILON) * scale);
+  return Number.isSafeInteger(minor) ? minor : null;
+}
+
+function paymentWorkflowError(statusCode, message) {
+  const error = new Error(message);
+  error.statusCode = statusCode;
+  return error;
+}
+
+async function saveStripePaymentHistory(paymentRecord) {
+  await mongoDatabase.collection("payments").updateOne(
+    { _id: paymentRecord.stripeCheckoutSessionId },
+    { $setOnInsert: { ...paymentRecord, _id: paymentRecord.stripeCheckoutSessionId } },
+    { upsert: true },
+  );
+}
+
+async function finalizeStripeCheckoutSession(session, expectedCustomerId = null) {
+  const metadata = session?.metadata ?? {};
+  const requestId = firstText(metadata.requestId);
+  const customerId = firstText(metadata.customerId);
+  if (session?.mode !== "payment" || !ObjectId.isValid(requestId) || !customerId) {
+    throw paymentWorkflowError(400, "This checkout session is not linked to a valid collection request.");
+  }
+  if (expectedCustomerId && customerId !== expectedCustomerId) {
+    throw paymentWorkflowError(403, "This payment session belongs to a different Customer account.");
+  }
+
+  const ownerFilter = customerRequestOwnerFilter(customerId);
+  const record = await mongoDatabase.collection("collectionRequests").findOne({ $and: [ownerFilter, { _id: new ObjectId(requestId) }] });
+  if (!record) throw paymentWorkflowError(404, "The collection request linked to this payment could not be found.");
+  const requestNumber = firstText(record.requestNumber, record.referenceNumber, record.trackingId) || String(record._id);
+  if (firstText(record.paymentCheckoutSessionId, record.payment?.checkoutSessionId) !== session.id) {
+    throw paymentWorkflowError(409, "This checkout session is no longer the active payment session for the request.");
+  }
+
+  const amount = optionalAmount(record.finalCollectionFee, record.finalFee, record.collectionFee, record.totalFee, record.finalAmount);
+  const currency = (firstText(record.finalCollectionFeeCurrency, record.currency, record.paymentCurrency) || "BDT").toLowerCase();
+  const expectedMinorAmount = stripeMinorUnitAmount(amount, currency);
+  if (expectedMinorAmount === null || expectedMinorAmount < 1 || session.amount_total !== expectedMinorAmount || session.currency?.toLowerCase() !== currency) {
+    throw paymentWorkflowError(409, "The Stripe amount or currency does not match the confirmed final collection fee.");
+  }
+
+  const paymentIntentId = typeof session.payment_intent === "string" ? session.payment_intent : session.payment_intent?.id;
+  const transactionId = firstText(paymentIntentId, session.id);
+  const paidAt = session.created ? new Date(session.created * 1000) : new Date();
+  const majorAmount = session.amount_total / stripeMinorUnitScale(currency);
+  const paymentRecord = {
+    requestId: String(record._id),
+    requestNumber,
+    customerId,
+    stripeCheckoutSessionId: session.id,
+    stripePaymentIntentId: paymentIntentId || null,
+    transactionId,
+    paymentMethod: "card",
+    method: "card",
+    provider: "Stripe",
+    amount: Number.isFinite(majorAmount) ? majorAmount : amount,
+    currency: currency.toUpperCase(),
+    status: "PAID",
+    paymentStatus: "PAID",
+    paymentDate: paidAt,
+    paidAt,
+    createdAt: new Date(),
+  };
+
+  if (session.payment_status !== "paid") {
+    return { paid: false, requestId: String(record._id), requestNumber };
+  }
+
+  if (isRequestPaid(record)) {
+    if (firstText(record.payment?.checkoutSessionId, record.paymentCheckoutSessionId) !== session.id) {
+      throw paymentWorkflowError(409, "This collection request has already been paid with another checkout session.");
+    }
+    await saveStripePaymentHistory(paymentRecord);
+    return { paid: true, requestId: String(record._id), requestNumber, alreadyRecorded: true };
+  }
+  if (requestStatus(record) !== "awaiting payment") {
+    throw paymentWorkflowError(409, "This request is no longer awaiting payment.");
+  }
+
+  const paymentSnapshot = {
+    status: "PAID",
+    paymentStatus: "PAID",
+    transactionId,
+    stripePaymentIntentId: paymentIntentId || null,
+    checkoutSessionId: session.id,
+    paymentMethod: "card",
+    method: "card",
+    provider: "Stripe",
+    amount: paymentRecord.amount,
+    currency: paymentRecord.currency,
+    paidAt,
+    paymentDate: paidAt,
+  };
+  const result = await mongoDatabase.collection("collectionRequests").updateOne({
+    $and: [
+      ownerFilter,
+      { _id: record._id },
+      requestStatusFilter("AWAITING_PAYMENT"),
+      { $or: [{ paymentStatus: { $in: [/^unpaid$/i, /^pending$/i, /^failed$/i] } }, { paymentStatus: { $exists: false } }] },
+      { paymentCheckoutSessionId: session.id },
+    ],
+  }, {
+    $set: {
+      status: "PAID",
+      paymentStatus: "PAID",
+      isPaid: true,
+      paidAt,
+      transactionId,
+      paymentMethod: "card",
+      payment: paymentSnapshot,
+      updatedAt: new Date(),
+    },
+    $push: { payments: paymentSnapshot },
+  });
+
+  if (!result.matchedCount) {
+    const latest = await mongoDatabase.collection("collectionRequests").findOne({ _id: record._id }, { projection: { status: 1, paymentStatus: 1, payment: 1, paymentCheckoutSessionId: 1 } });
+    if (isRequestPaid(latest ?? {}) && firstText(latest?.payment?.checkoutSessionId, latest?.paymentCheckoutSessionId) === session.id) {
+      await saveStripePaymentHistory(paymentRecord);
+      return { paid: true, requestId: String(record._id), requestNumber, alreadyRecorded: true };
+    }
+    throw paymentWorkflowError(409, "The request changed before payment could be recorded. Contact an Admin with the Stripe transaction ID.");
+  }
+
+  await saveStripePaymentHistory(paymentRecord);
+  let notificationsSaved = true;
+  try {
+    await insertInAppNotifications([{
+      userId: customerId,
+      recipientRole: "customer",
+      type: "PAYMENT_RECEIVED",
+      title: "Collection payment received",
+      message: `Your payment for request ${requestNumber} was verified successfully.`,
+      requestId: String(record._id),
+      requestNumber,
+      href: `/dashboard/requests/${record._id}`,
+    }]);
+  } catch (error) {
+    notificationsSaved = false;
+    console.error("Payment was recorded, but its Customer notification could not be saved.", error);
+  }
+  return { paid: true, requestId: String(record._id), requestNumber, notificationsSaved };
+}
+
+async function markStripeCheckoutFailed(session) {
+  const requestId = firstText(session?.metadata?.requestId);
+  const customerId = firstText(session?.metadata?.customerId);
+  if (!ObjectId.isValid(requestId) || !customerId || !session?.id) return;
+  await mongoDatabase.collection("collectionRequests").updateOne({
+    $and: [customerRequestOwnerFilter(customerId), { _id: new ObjectId(requestId), paymentCheckoutSessionId: session.id }, requestStatusFilter("AWAITING_PAYMENT")],
+  }, { $set: { paymentStatus: "FAILED", updatedAt: new Date() } });
 }
 
 app.get("/api/notifications", requireAuth, async (request, response) => {
