@@ -119,21 +119,48 @@ function numericAmount(...values) {
   return 0;
 }
 
+function canonicalRequestStatus(...values) {
+  const raw = firstText(...values);
+  const normalized = raw.toLowerCase().replace(/[_-]+/g, " ").trim();
+  const aliases = {
+    requested: "REQUESTED", pending: "REQUESTED", "awaiting approval": "REQUESTED", "pending approval": "REQUESTED",
+    approved: "APPROVED", assigned: "APPROVED", "new assigned": "APPROVED", "assigned to operator": "APPROVED",
+    scheduled: "SCHEDULED", "pickup scheduled": "SCHEDULED", confirmed: "SCHEDULED", "in progress": "SCHEDULED", "collection started": "SCHEDULED", "picked up": "SCHEDULED",
+    collected: "COLLECTED", done: "COLLECTED", "awaiting payment": "AWAITING_PAYMENT", paid: "PAID",
+    completed: "COMPLETED", cancelled: "CANCELLED", canceled: "CANCELLED", rejected: "REJECTED", declined: "REJECTED",
+  };
+  return aliases[normalized] ?? (raw || "Unknown");
+}
+
+function requestCollectionStartDate(record) {
+  const recordedStart = record.collectionStartedAt ?? record.pickedUpAt;
+  if (recordedStart) return requestDate(recordedStart);
+  const rawStatus = firstText(record.status, record.requestStatus, record.collectionStatus).toLowerCase().replace(/[_-]+/g, " ");
+  return ["in progress", "collection started", "picked up"].includes(rawStatus) ? requestDate(record.updatedAt) : null;
+}
+
 function requestStatus(request) {
-  return firstText(request.status, request.requestStatus, request.collectionStatus)
+  return canonicalRequestStatus(request.status, request.requestStatus, request.collectionStatus)
     .toLowerCase()
     .replace(/[_-]+/g, " ");
 }
 
+function canonicalPaymentStatus(...values) {
+  const normalizedValues = values.map((value) => String(value ?? "").toLowerCase().replace(/[_-]+/g, " ").trim());
+  if (normalizedValues.some((value) => ["paid", "success", "succeeded", "captured", "complete", "completed"].includes(value))) return "PAID";
+  if (normalizedValues.some((value) => ["failed", "failure", "declined", "error"].includes(value))) return "FAILED";
+  if (normalizedValues.some((value) => ["pending", "processing", "initiated", "in progress"].includes(value))) return "PENDING";
+  return "UNPAID";
+}
+
 function isRequestPaid(record) {
-  const paymentStatus = firstText(record.paymentStatus, record.payment?.status).toLowerCase();
-  return record.isPaid === true || ["paid", "success", "succeeded", "captured", "complete", "completed"].includes(paymentStatus);
+  return record.isPaid === true || canonicalPaymentStatus(record.paymentStatus, record.payment?.status) === "PAID";
 }
 
 function requestBucket(status) {
-  if (["pending", "requested", "awaiting approval", "pending approval", "awaiting payment"].includes(status)) return "pending";
-  if (["scheduled", "pickup scheduled", "confirmed", "assigned", "approved", "in progress", "paid"].includes(status)) return "scheduled";
-  if (["completed", "collected", "done"].includes(status)) return "completed";
+  if (["requested", "awaiting payment"].includes(status)) return "pending";
+  if (["scheduled", "approved", "paid"].includes(status)) return "scheduled";
+  if (["completed", "collected"].includes(status)) return "completed";
   return "other";
 }
 
@@ -177,10 +204,9 @@ function operatorAssignmentFilter(operatorId) {
 function requestStatusFilter(status) {
   const statusAliases = {
     REQUESTED: ["requested", "pending", "awaiting approval", "pending approval"],
-    APPROVED: ["approved"],
-    SCHEDULED: ["scheduled", "pickup scheduled", "confirmed", "assigned"],
-    IN_PROGRESS: ["in progress", "collection started", "picked up"],
+    APPROVED: ["approved", "assigned", "new assigned", "assigned to operator"],
     COLLECTED: ["collected", "done"],
+    SCHEDULED: ["scheduled", "pickup scheduled", "confirmed", "in progress", "collection started", "picked up"],
     AWAITING_PAYMENT: ["awaiting payment"],
     PAID: ["paid"],
     COMPLETED: ["completed"],
@@ -298,7 +324,7 @@ function calculateFinalCollectionFee(items) {
 }
 
 function toCustomerRequestDetails(request, operator = null) {
-  const status = firstText(request.status, request.requestStatus, request.collectionStatus) || "Unknown";
+  const status = canonicalRequestStatus(request.status, request.requestStatus, request.collectionStatus);
   const pickup = request.pickup && typeof request.pickup === "object" ? request.pickup : {};
   const embeddedOperator = request.operator ?? request.assignedOperator ?? request.operatorInfo ?? {};
   const operatorName = firstText(embeddedOperator.name, embeddedOperator.fullName, embeddedOperator.displayName, request.operatorName, request.assignedOperatorName, operator?.name);
@@ -327,13 +353,13 @@ function toCustomerRequestDetails(request, operator = null) {
     id: String(request._id),
     requestNumber: firstText(request.requestNumber, request.referenceNumber, request.trackingId) || String(request._id),
     status,
-    paymentStatus: firstText(request.paymentStatus, request.payment?.status) || "UNPAID",
+    paymentStatus: canonicalPaymentStatus(request.paymentStatus, request.payment?.status),
     createdAt: requestDate(request.createdAt),
     updatedAt: requestDate(request.updatedAt),
     requestedAt: requestDate(request.requestedAt ?? request.createdAt),
     approvedAt: requestDate(request.approvedAt ?? request.approvalDate),
     scheduledAt: requestDate(request.scheduledAt ?? request.scheduledDate ?? pickup.scheduledDate),
-    collectionStartedAt: requestDate(request.collectionStartedAt ?? request.pickedUpAt),
+    collectionStartedAt: requestCollectionStartDate(request),
     collectedAt: requestDate(request.collectedAt ?? request.collectionDate),
     finalFeeConfirmedAt: requestDate(request.finalFeeConfirmedAt),
     paidAt: requestDate(request.paidAt ?? request.payment?.paidAt ?? request.paymentDate),
@@ -370,7 +396,7 @@ function toCustomerRequestDetails(request, operator = null) {
 }
 
 function toCustomerPaymentRecord(payment, request) {
-  const status = firstText(payment.status, payment.paymentStatus, payment.payment_status, payment.transactionStatus, request.paymentStatus, request.payment?.status) || "UNKNOWN";
+  const status = canonicalPaymentStatus(payment.status, payment.paymentStatus, payment.payment_status, payment.transactionStatus, request.paymentStatus, request.payment?.status);
   const transactionId = firstText(payment.transactionId, payment.transaction_id, payment.txnId, payment.tranId, payment.tran_id, payment.bank_tran_id, payment.val_id, payment.paymentIntentId, payment.stripePaymentIntentId, payment.paymentId, payment._id?.toString?.());
   const method = firstText(payment.paymentMethod, payment.payment_method, payment.method, payment.card_type, payment.gateway, payment.provider, request.paymentMethod, request.payment?.method);
   const amount = optionalAmount(
@@ -466,7 +492,7 @@ function toCustomerRequest(request) {
     id: String(request._id),
     reference: firstText(request.referenceNumber, request.requestNumber, request.trackingId),
     category: requestCategoryName(request),
-    status: firstText(request.status, request.requestStatus, request.collectionStatus) || "Unknown",
+    status: canonicalRequestStatus(request.status, request.requestStatus, request.collectionStatus),
     createdAt,
     pickupDate,
   };
@@ -751,7 +777,7 @@ app.post("/api/payments/stripe/webhook", express.raw({ type: "application/json" 
     } else if (event.type === "checkout.session.async_payment_failed" || event.type === "payment_intent.payment_failed") {
       await markStripeCheckoutFailed(event.data.object, "FAILED");
     } else if (event.type === "checkout.session.expired") {
-      await markStripeCheckoutFailed(event.data.object, "CANCELLED");
+      await markStripeCheckoutFailed(event.data.object, "UNPAID");
     }
     return response.json({ received: true });
   } catch (error) {
@@ -896,7 +922,7 @@ function operatorCollectionStats(records) {
     const status = requestStatus(record);
     if (["assigned", "approved", "new", "new assigned", "assigned to operator"].includes(status)) stats.newAssignedRequests += 1;
     if (["scheduled", "pickup scheduled", "confirmed"].includes(status)) stats.scheduledPickups += 1;
-    if (["collected", "picked up", "awaiting payment"].includes(status)) stats.collectedRequests += 1;
+    if (["collected", "awaiting payment", "paid"].includes(status)) stats.collectedRequests += 1;
     if (["completed", "done"].includes(status)) stats.completedRequests += 1;
     const items = requestCategories(record);
     const actualWeights = items.map((item) => optionalAmount(item.actualWeightKg)).filter((weight) => weight !== null);
@@ -917,7 +943,7 @@ function toAdminOperatorRequest(record) {
   return {
     id: String(record._id),
     requestNumber: firstText(record.requestNumber, record.referenceNumber, record.trackingId) || String(record._id),
-    status: firstText(record.status, record.requestStatus, record.collectionStatus) || "Unknown",
+    status: canonicalRequestStatus(record.status, record.requestStatus, record.collectionStatus),
     pickupAddress: firstText(pickup.address, record.pickupAddress, record.address),
     pickupArea: firstText(pickup.area, pickup.city, pickup.serviceAreaName, record.serviceAreaName),
     preferredDate: requestDate(record.scheduledDate ?? record.pickupDate ?? record.preferredDate ?? pickup.preferredDate),
@@ -1599,7 +1625,7 @@ app.get("/api/customer/collection-requests", requireRole("customer"), async (req
     const ownerFilter = customerRequestOwnerFilter(request.authUser.id);
     const search = typeof request.query.search === "string" ? request.query.search.trim().slice(0, 100) : "";
     const requestedStatus = typeof request.query.status === "string" ? request.query.status.trim().toUpperCase() : "ALL";
-    const allowedStatuses = new Set(["ALL", "REQUESTED", "APPROVED", "SCHEDULED", "IN_PROGRESS", "COLLECTED", "AWAITING_PAYMENT", "PAID", "COMPLETED", "CANCELLED", "REJECTED"]);
+      const allowedStatuses = new Set(["ALL", "REQUESTED", "APPROVED", "SCHEDULED", "COLLECTED", "AWAITING_PAYMENT", "PAID", "COMPLETED", "CANCELLED", "REJECTED"]);
     if (!allowedStatuses.has(requestedStatus)) {
       return response.status(400).json({ message: "Choose a valid request status filter." });
     }
@@ -1640,8 +1666,8 @@ app.get("/api/customer/collection-requests", requireRole("customer"), async (req
       id: String(record._id),
       requestNumber: firstText(record.requestNumber, record.referenceNumber, record.trackingId) || String(record._id),
       categoryNames: requestCategories(record).map((item) => item.name),
-      status: firstText(record.status, record.requestStatus, record.collectionStatus) || "Unknown",
-      paymentStatus: firstText(record.paymentStatus, record.payment?.status) || "UNPAID",
+      status: canonicalRequestStatus(record.status, record.requestStatus, record.collectionStatus),
+      paymentStatus: canonicalPaymentStatus(record.paymentStatus, record.payment?.status),
       createdAt: requestDate(record.createdAt ?? record.requestedAt),
       pickupDate: requestDate(record.scheduledDate ?? record.pickupDate ?? record.collectionDate ?? record.pickup?.preferredDate ?? record.preferredDate),
       estimatedTotalFee: optionalAmount(record.estimatedTotalFee, record.estimatedFee, record.estimatedCollectionFee),
@@ -1698,6 +1724,7 @@ app.post("/api/customer/collection-requests/:id/cancel", requireRole("customer")
       $and: [
         customerRequestOwnerFilter(request.authUser.id),
         { _id: new ObjectId(requestId) },
+        { $or: [{ collectionStartedAt: { $exists: false } }, { collectionStartedAt: null }] },
         { $or: [
           { status: eligibleStatus },
           { status: { $exists: false }, requestStatus: eligibleStatus },
@@ -2016,7 +2043,7 @@ app.get("/api/customer/dashboard/overview", requireRole("customer"), async (requ
       const bucket = requestBucket(requestStatus(record));
       statusOverview[bucket] += 1;
 
-      if (bucket === "completed") {
+      if (["collected", "awaiting payment", "paid", "completed"].includes(requestStatus(record))) {
         totalWasteCollectedKg += numericAmount(
           record.collectedWeightKg,
           record.actualWeightKg,
@@ -2081,7 +2108,7 @@ app.get("/api/operator/dashboard/overview", requireRole("operator"), async (requ
 
     const newStatuses = new Set(["assigned", "approved", "new", "new assigned", "assigned to operator"]);
     const scheduledStatuses = new Set(["scheduled", "pickup scheduled", "confirmed"]);
-    const collectedStatuses = new Set(["collected", "picked up", "awaiting payment"]);
+    const collectedStatuses = new Set(["collected", "awaiting payment", "paid"]);
     const completedStatuses = new Set(["completed", "done"]);
     const stats = {
       totalAssignedRequests: records.length,
@@ -2211,7 +2238,7 @@ app.get("/api/operator/requests", requireRole("operator"), async (request, respo
         preferredPickupDate: requestDate(pickup.preferredDate ?? record.preferredDate ?? record.scheduledDate ?? record.pickupDate),
         categories: items,
         estimatedWeightKg,
-        status: firstText(record.status, record.requestStatus, record.collectionStatus) || "Unknown",
+        status: canonicalRequestStatus(record.status, record.requestStatus, record.collectionStatus),
       };
     });
 
@@ -2276,7 +2303,7 @@ app.get("/api/operator/requests/:id", requireRole("operator"), async (request, r
         scheduledTimeSlot: firstText(record.scheduledTimeSlot, pickup.scheduledTimeSlot),
       },
       categories: requestItems,
-      status: firstText(record.status, record.requestStatus, record.collectionStatus) || "Unknown",
+      status: canonicalRequestStatus(record.status, record.requestStatus, record.collectionStatus),
       collectionDate: requestDate(record.collectionDate),
       collectionNotes: firstText(record.collectionNotes, record.operatorNotes),
       collectionProofFileId: firstText(record.collectionProofFileId) || null,
@@ -2288,9 +2315,9 @@ app.get("/api/operator/requests/:id", requireRole("operator"), async (request, r
       finalCollectionFeeByCurrency: record.finalCollectionFeeByCurrency && typeof record.finalCollectionFeeByCurrency === "object" ? record.finalCollectionFeeByCurrency : null,
       finalCollectionFeeCurrency: firstText(record.finalCollectionFeeCurrency) || null,
       finalFeeConfirmedAt: requestDate(record.finalFeeConfirmedAt),
-      paymentStatus: firstText(record.paymentStatus, record.payment?.status) || "UNPAID",
+      paymentStatus: canonicalPaymentStatus(record.paymentStatus, record.payment?.status),
       processingStatus: firstText(record.processingStatus) || "PENDING",
-      collectionStartedAt: requestDate(record.collectionStartedAt),
+      collectionStartedAt: requestCollectionStartDate(record),
     } });
   } catch (error) {
     console.error("Failed to load operator request details.", error);
@@ -2319,13 +2346,14 @@ app.patch("/api/operator/requests/:id/schedule", requireRole("operator"), async 
     const ownedRequestFilter = { $and: [operatorAssignmentFilter(request.authUser.id), { _id: new ObjectId(requestId) }] };
     const record = await database.collection("collectionRequests").findOne(ownedRequestFilter);
     if (!record) return response.status(404).json({ message: "Assigned request not found." });
+    if (record.collectionStartedAt) return response.status(409).json({ message: "The collection has already started, so its pickup schedule can no longer be changed." });
     if (!["approved", "assigned", "scheduled", "pickup scheduled", "confirmed"].includes(requestStatus(record))) {
       return response.status(409).json({ message: "This request cannot be scheduled in its current status. It must be approved and assigned first." });
     }
 
     const now = new Date();
     const result = await database.collection("collectionRequests").updateOne({
-      $and: [ownedRequestFilter, operatorStatusFilter(["APPROVED", "ASSIGNED", "SCHEDULED", "PICKUP SCHEDULED", "CONFIRMED"])],
+      $and: [ownedRequestFilter, operatorStatusFilter(["APPROVED", "ASSIGNED", "SCHEDULED", "PICKUP SCHEDULED", "CONFIRMED"]), { $or: [{ collectionStartedAt: { $exists: false } }, { collectionStartedAt: null }] }],
     }, {
       $set: {
         status: "SCHEDULED",
@@ -2370,21 +2398,21 @@ app.post("/api/operator/requests/:id/start", requireRole("operator"), async (req
   try {
     const database = mongoDatabase;
     const ownerFilter = { $and: [operatorAssignmentFilter(request.authUser.id), { _id: new ObjectId(requestId) }] };
-    const record = await database.collection("collectionRequests").findOne(ownerFilter, { projection: { status: 1, requestStatus: 1, collectionStatus: 1 } });
+    const record = await database.collection("collectionRequests").findOne(ownerFilter, { projection: { status: 1, requestStatus: 1, collectionStatus: 1, collectionStartedAt: 1 } });
     if (!record) return response.status(404).json({ message: "Assigned request not found." });
-    if (requestStatus(record) === "in progress" || requestStatus(record) === "collection started") {
-      return response.json({ message: "Collection is already in progress.", status: "IN_PROGRESS" });
+    if (record.collectionStartedAt) {
+      return response.json({ message: "Collection is already in progress.", status: "SCHEDULED", collectionStartedAt: requestDate(record.collectionStartedAt) });
     }
-    if (!["scheduled", "pickup scheduled"].includes(requestStatus(record))) {
+    if (requestStatus(record) !== "scheduled") {
       return response.status(409).json({ message: "Confirm a pickup schedule before starting collection." });
     }
 
     const startedAt = new Date();
     const result = await database.collection("collectionRequests").updateOne({
-      $and: [ownerFilter, operatorStatusFilter(["SCHEDULED", "PICKUP SCHEDULED"])],
-    }, { $set: { status: "IN_PROGRESS", collectionStartedAt: startedAt, collectionStartedBy: request.authUser.id, updatedAt: startedAt } });
+      $and: [ownerFilter, operatorStatusFilter(["SCHEDULED"]), { $or: [{ collectionStartedAt: { $exists: false } }, { collectionStartedAt: null }] }],
+    }, { $set: { status: "SCHEDULED", collectionStartedAt: startedAt, collectionStartedBy: request.authUser.id, updatedAt: startedAt } });
     if (!result.matchedCount) return response.status(409).json({ message: "The request status changed. Refresh before starting collection." });
-    return response.json({ message: "Collection started. Customers can no longer cancel this request directly.", status: "IN_PROGRESS" });
+    return response.json({ message: "Collection started. The request remains SCHEDULED until actual weights are recorded; customers can no longer cancel it.", status: "SCHEDULED", collectionStartedAt: startedAt.toISOString() });
   } catch (error) {
     console.error("Failed to start operator collection.", error);
     return response.status(503).json({ message: "Collection could not be started right now." });
@@ -2426,7 +2454,8 @@ app.post(
       const ownerFilter = { $and: [operatorAssignmentFilter(request.authUser.id), { _id: new ObjectId(requestId) }] };
       const record = await database.collection("collectionRequests").findOne(ownerFilter);
       if (!record) return response.status(404).json({ message: "Assigned request not found." });
-      if (requestStatus(record) !== "in progress" && requestStatus(record) !== "collection started") {
+      const legacyInProgress = ["in progress", "collection started", "picked up"].includes(firstText(record.status, record.requestStatus, record.collectionStatus).toLowerCase().replace(/[_-]+/g, " "));
+      if (!record.collectionStartedAt && !legacyInProgress) {
         return response.status(409).json({ message: "Start the scheduled collection before recording actual weights." });
       }
       const storedItems = Array.isArray(record.items) && record.items.length
@@ -2478,7 +2507,10 @@ app.post(
       }
 
       const result = await database.collection("collectionRequests").updateOne({
-        $and: [ownerFilter, operatorStatusFilter(["IN_PROGRESS", "COLLECTION STARTED"])],
+        $and: [ownerFilter, { $or: [
+          { $and: [operatorStatusFilter(["SCHEDULED"]), { collectionStartedAt: { $exists: true, $ne: null } }] },
+          operatorStatusFilter(["IN_PROGRESS", "COLLECTION STARTED", "PICKED UP"]),
+        ] }],
       }, {
         $set: {
           items: feeCalculation.items,
@@ -2610,7 +2642,7 @@ app.get("/api/operator/recycling", requireRole("operator"), async (request, resp
       .map((record) => ({
         id: String(record._id),
         requestNumber: firstText(record.requestNumber, record.referenceNumber, record.trackingId) || String(record._id),
-        status: firstText(record.status, record.requestStatus, record.collectionStatus) || "Unknown",
+        status: canonicalRequestStatus(record.status, record.requestStatus, record.collectionStatus),
         processingStatus: firstText(record.processingStatus) || "PENDING",
         categories: requestCategories(record).map((item, itemIndex) => ({
           itemIndex,
@@ -2831,7 +2863,7 @@ app.get("/api/admin/dashboard/overview", requireRole("admin"), async (_request, 
       if (requestsMonth) requestsMonth.requests += 1;
 
       const items = requestCategories(record);
-      const isCollected = ["collected", "completed", "done", "awaiting payment"].includes(status);
+      const isCollected = ["collected", "completed", "awaiting payment", "paid"].includes(status);
       for (const item of items) {
         const actual = optionalAmount(item.actualWeightKg);
         categoryCounts.set(item.name, (categoryCounts.get(item.name) ?? 0) + 1);
@@ -2893,8 +2925,8 @@ app.get("/api/admin/requests", requireRole("admin"), async (request, response) =
     return response.json({ requests: records.map((record) => ({
       id: String(record._id),
       requestNumber: firstText(record.requestNumber, record.referenceNumber, record.trackingId) || String(record._id),
-      status: firstText(record.status, record.requestStatus, record.collectionStatus) || "Unknown",
-      paymentStatus: firstText(record.paymentStatus, record.payment?.status) || "UNPAID",
+      status: canonicalRequestStatus(record.status, record.requestStatus, record.collectionStatus),
+      paymentStatus: canonicalPaymentStatus(record.paymentStatus, record.payment?.status),
       processingStatus: firstText(record.processingStatus) || "PENDING",
       customerName: firstText(record.customer?.name, record.customerName, record.customerFullName, usersById.get(firstText(record.customerId, record.userId, record.customer_id, record.customer?.userId, record.customer?.id))?.name) || "Customer",
       customerEmail: firstText(record.customer?.email, record.customerEmail, usersById.get(firstText(record.customerId, record.userId, record.customer_id, record.customer?.userId, record.customer?.id))?.email),
@@ -2934,8 +2966,8 @@ app.get("/api/admin/requests/:id", requireRole("admin"), async (request, respons
     return response.json({ request: {
       id: String(record._id),
       requestNumber: firstText(record.requestNumber, record.referenceNumber, record.trackingId) || String(record._id),
-      status: firstText(record.status, record.requestStatus, record.collectionStatus) || "Unknown",
-      paymentStatus: firstText(record.paymentStatus, record.payment?.status) || "UNPAID",
+      status: canonicalRequestStatus(record.status, record.requestStatus, record.collectionStatus),
+      paymentStatus: canonicalPaymentStatus(record.paymentStatus, record.payment?.status),
       processingStatus: firstText(record.processingStatus) || "PENDING",
       customer: {
         id: customerId,
@@ -2968,7 +3000,7 @@ app.get("/api/admin/requests/:id", requireRole("admin"), async (request, respons
       requestedAt: requestDate(record.requestedAt ?? record.createdAt),
       approvedAt: requestDate(record.approvedAt),
       scheduledAt: requestDate(record.scheduledAt ?? record.scheduledDate),
-      collectionStartedAt: requestDate(record.collectionStartedAt ?? record.pickedUpAt),
+      collectionStartedAt: requestCollectionStartDate(record),
       collectedAt: requestDate(record.collectedAt ?? record.collectionDate),
       completedAt: requestDate(record.completedAt),
       payment: {
@@ -2997,8 +3029,9 @@ app.get("/api/admin/requests/:id", requireRole("admin"), async (request, respons
 });
 
 function requestCollectionHasStarted(record) {
+  const rawStatus = firstText(record.status, record.requestStatus, record.collectionStatus).toLowerCase().replace(/[_-]+/g, " ");
   const status = requestStatus(record);
-  if (["in progress", "collection started", "picked up", "collected", "awaiting payment", "completed", "done"].includes(status)) return true;
+  if (["in progress", "collection started", "picked up"].includes(rawStatus) || ["collected", "awaiting payment", "paid", "completed"].includes(status)) return true;
   if (record.collectionStartedAt || record.pickedUpAt || record.collectedAt || record.collectionDate || record.completedAt) return true;
   return requestCategories(record).some((item) => optionalAmount(item.actualWeightKg) !== null);
 }
@@ -3128,7 +3161,8 @@ async function finalizeStripeCheckoutSession(session, expectedCustomerId = null)
       ownerFilter,
       { _id: record._id },
       requestStatusFilter("AWAITING_PAYMENT"),
-      { $or: [{ paymentStatus: { $in: [/^unpaid$/i, /^pending$/i, /^failed$/i] } }, { paymentStatus: { $exists: false } }] },
+      { isPaid: { $ne: true } },
+      { $or: [{ paymentStatus: { $in: [/^unpaid$/i, /^pending$/i, /^failed$/i, /^cancelled$/i, /^canceled$/i] } }, { paymentStatus: { $exists: false } }] },
       { paymentCheckoutSessionId: session.id },
     ],
   }, {
@@ -3186,15 +3220,20 @@ async function markStripeCheckoutFailed(session, paymentStatus = "FAILED") {
 
   const collection = mongoDatabase.collection("collectionRequests");
   const ownerFilter = customerRequestOwnerFilter(customerId);
+  const outcomeFilter = paymentStatus === "UNPAID"
+    ? { $or: [{ paymentStatus: { $in: [/^unpaid$/i, /^pending$/i] } }, { paymentStatus: { $exists: false } }] }
+    : { paymentStatus: { $not: /^paid$/i } };
+  const notAlreadyPaid = { $and: [{ isPaid: { $ne: true } }, outcomeFilter] };
   const record = await collection.findOne({
-    $and: [ownerFilter, { _id: new ObjectId(requestId) }, paymentIdentityFilter, requestStatusFilter("AWAITING_PAYMENT"), { paymentStatus: { $nin: ["PAID", "paid"] } }],
+    $and: [ownerFilter, { _id: new ObjectId(requestId) }, paymentIdentityFilter, requestStatusFilter("AWAITING_PAYMENT"), notAlreadyPaid],
   });
   if (!record) return;
 
-  const sessionId = firstText(session?.id, record.paymentCheckoutSessionId);
-  const paymentIntentId = typeof session?.payment_intent === "string" ? session.payment_intent : session?.id;
+  const isPaymentIntentEvent = session?.object === "payment_intent";
+  const sessionId = isPaymentIntentEvent ? firstText(record.paymentCheckoutSessionId) : firstText(session?.id, record.paymentCheckoutSessionId);
+  const paymentIntentId = isPaymentIntentEvent ? session.id : typeof session?.payment_intent === "string" ? session.payment_intent : session?.payment_intent?.id;
   const saved = await collection.updateOne({
-    $and: [ownerFilter, { _id: record._id }, paymentIdentityFilter, requestStatusFilter("AWAITING_PAYMENT"), { paymentStatus: { $nin: ["PAID", "paid"] } }],
+    $and: [ownerFilter, { _id: record._id }, paymentIdentityFilter, requestStatusFilter("AWAITING_PAYMENT"), notAlreadyPaid],
   }, { $set: { paymentStatus, updatedAt: new Date() } });
   if (!saved.matchedCount || !sessionId) return;
 
@@ -3255,6 +3294,56 @@ app.patch("/api/notifications/:id/read", requireAuth, async (request, response) 
   } catch (error) {
     console.error("Failed to mark an account notification as read.", error);
     return response.status(503).json({ message: "The notification could not be updated." });
+  }
+});
+
+app.patch("/api/admin/requests/:id/cancel", requireRole("admin"), async (request, response) => {
+  response.set("Cache-Control", "no-store");
+  const requestId = typeof request.params.id === "string" ? request.params.id : "";
+  if (!ObjectId.isValid(requestId)) return response.status(404).json({ message: "Collection request not found." });
+
+  try {
+    const collection = mongoDatabase.collection("collectionRequests");
+    const id = new ObjectId(requestId);
+    const record = await collection.findOne({ _id: id });
+    if (!record) return response.status(404).json({ message: "Collection request not found." });
+    if (requestCollectionHasStarted(record)) return response.status(409).json({ message: "A request cannot be cancelled after collection has started." });
+    if (!["requested", "approved", "scheduled"].includes(requestStatus(record))) {
+      return response.status(409).json({ message: "Only a requested, approved, or scheduled request can be cancelled." });
+    }
+
+    const cancelledAt = new Date();
+    const result = await collection.updateOne({
+      $and: [
+        { _id: id },
+        requestRawStatusFilter(record),
+        { $or: [{ collectionStartedAt: { $exists: false } }, { collectionStartedAt: null }] },
+      ],
+    }, { $set: { status: "CANCELLED", cancelledAt, cancelledBy: request.authUser.id, updatedAt: cancelledAt } });
+    if (!result.matchedCount) return response.status(409).json({ message: "The request changed before it could be cancelled. Refresh and try again." });
+
+    const customerId = firstText(record.customerId, record.userId, record.customer_id, record.customer?.userId, record.customer?.id, record.customer?._id?.toString?.());
+    const requestNumber = firstText(record.requestNumber, record.referenceNumber, record.trackingId) || String(record._id);
+    let notificationsSaved = true;
+    try {
+      await insertInAppNotifications([{
+        userId: customerId,
+        recipientRole: "customer",
+        type: "REQUEST_CANCELLED",
+        title: "Collection request cancelled",
+        message: `Request ${requestNumber} was cancelled by the Admin before collection started.`,
+        requestId: String(record._id),
+        requestNumber,
+        href: `/dashboard/requests/${record._id}`,
+      }]);
+    } catch (notificationError) {
+      notificationsSaved = false;
+      console.error("Admin cancelled a request, but the Customer notification could not be saved.", notificationError);
+    }
+    return response.json({ message: notificationsSaved ? "Request cancelled and Customer notified." : "Request cancelled, but the Customer notification could not be saved.", status: "CANCELLED", notificationsSaved });
+  } catch (error) {
+    console.error("Failed to cancel Admin collection request.", error);
+    return response.status(503).json({ message: "The request could not be cancelled right now." });
   }
 });
 
@@ -3333,7 +3422,7 @@ app.patch("/api/admin/requests/:id/assign", requireRole("admin"), async (request
     let notificationsSaved = true;
     try { await insertInAppNotifications(notifications); }
     catch (notificationError) { notificationsSaved = false; console.error("Operator reassigned, but notification records could not be saved.", notificationError); }
-    return response.json({ message: notificationsSaved ? "Operator reassigned and notifications saved." : "Operator reassigned, but notifications could not be saved.", status: firstText(record.status, record.requestStatus, record.collectionStatus), notificationsSaved });
+    return response.json({ message: notificationsSaved ? "Operator reassigned and notifications saved." : "Operator reassigned, but notifications could not be saved.", status: canonicalRequestStatus(record.status, record.requestStatus, record.collectionStatus), notificationsSaved });
   } catch (error) {
     console.error("Failed to reassign a collection request.", error);
     return response.status(503).json({ message: "The Operator could not be reassigned right now." });
