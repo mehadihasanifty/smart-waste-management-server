@@ -10,7 +10,15 @@ import { toNodeHandler } from "better-auth/node";
 import { GridFSBucket, MongoClient, ObjectId } from "mongodb";
 import multer from "multer";
 import Stripe from "stripe";
-import { v2 as cloudinary } from "cloudinary";
+
+// Cloudinary's package reads CLOUDINARY_URL during module initialization and
+// throws for malformed values. Ignore that value and use the individual
+// credentials below when they are available, without editing the user's .env.
+if (process.env.CLOUDINARY_URL && !/^cloudinary:\/\//i.test(process.env.CLOUDINARY_URL.trim())) {
+  console.warn("Ignoring CLOUDINARY_URL because it does not use the cloudinary:// scheme.");
+  delete process.env.CLOUDINARY_URL;
+}
+const { v2: cloudinary } = await import("cloudinary");
 
 const cloudinaryEnabled = Boolean(process.env.CLOUDINARY_URL
   || (process.env.CLOUDINARY_CLOUD_NAME && process.env.CLOUDINARY_API_KEY && process.env.CLOUDINARY_API_SECRET));
@@ -83,6 +91,12 @@ const activeRecyclingCenterFilter = {
 
 function firstText(...values) {
   return values.find((value) => typeof value === "string" && value.trim())?.trim() ?? "";
+}
+
+function userIdFilter(id) {
+  const candidates = [id];
+  if (ObjectId.isValid(id)) candidates.push(new ObjectId(id));
+  return { _id: { $in: candidates } };
 }
 
 function categoryImageUrl(category) {
@@ -427,6 +441,8 @@ function toCustomerRequestDetails(request, operator = null) {
       ? request.finalCollectionFeeByCurrency
       : null,
     finalCollectionFeeCurrency: firstText(request.finalCollectionFeeCurrency) || null,
+    paymentMethod: firstText(request.paymentMethod, request.payment?.method) || null,
+    cashPaymentStatus: firstText(request.payment?.cashConfirmationStatus) || null,
     processingStatus: firstText(request.processingStatus) || "PENDING",
     currency,
     collectionNotes: firstText(request.collectionNotes, request.operatorNotes, request.notes),
@@ -881,7 +897,7 @@ app.post("/api/ai/assistant", async (request, response) => {
       description: firstText(category.shortDescription, category.description, category.details).slice(0, 500),
       acceptedWaste: categoryExamples(category).slice(0, 20).map((item) => item.slice(0, 120)),
     })).filter((category) => category.name);
-    const model = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+    const model = process.env.GEMINI_MODEL?.trim() || "gemini-3.5-flash-lite";
     const result = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
@@ -895,6 +911,13 @@ app.post("/api/ai/assistant", async (request, response) => {
       signal: AbortSignal.timeout(30000),
     });
     if (!result.ok) {
+      const providerError = await result.json().catch(() => null);
+      console.error("Gemini assistant request failed.", {
+        status: result.status,
+        code: providerError?.error?.status,
+        message: providerError?.error?.message,
+        model,
+      });
       return response.status(503).json({ message: "The recycling assistant is temporarily unavailable. Please try again." });
     }
     const data = await result.json();
@@ -905,7 +928,8 @@ app.post("/api/ai/assistant", async (request, response) => {
       return response.status(503).json({ message: "The assistant could not answer that message. Please try rephrasing it." });
     }
     return response.json({ reply });
-  } catch {
+  } catch (error) {
+    console.error("Gemini assistant request could not be completed.", error);
     return response.status(503).json({ message: "The recycling assistant is temporarily unavailable. Please try again." });
   }
 });
@@ -1111,6 +1135,48 @@ app.get("/api/admin/operators", requireRole("admin"), async (_request, response)
   } catch (error) {
     console.error("Failed to load Admin Operators.", error);
     return response.status(503).json({ message: "Operator accounts are temporarily unavailable." });
+  }
+});
+
+app.get("/api/admin/customers", requireRole("admin"), async (request, response) => {
+  response.set("Cache-Control", "no-store");
+  const page = Math.max(1, Math.min(100000, Number.parseInt(String(request.query.page || "1"), 10) || 1));
+  const limit = Math.max(1, Math.min(50, Number.parseInt(String(request.query.limit || "12"), 10) || 12));
+  const term = typeof request.query.q === "string" ? request.query.q.trim().slice(0, 120) : "";
+  const escapedTerm = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const filter = { role: { $regex: /^customer$/i } };
+  if (escapedTerm) {
+    filter.$or = ["name", "fullName", "email", "phoneNumber"].map((field) => ({
+      [field]: { $regex: escapedTerm, $options: "i" },
+    }));
+  }
+
+  try {
+    const users = mongoDatabase.collection("user");
+    const [total, records] = await Promise.all([
+      users.countDocuments(filter),
+      users.find(filter)
+        .project({ name: 1, fullName: 1, email: 1, phoneNumber: 1, image: 1, isActive: 1, createdAt: 1 })
+        .sort({ name: 1, email: 1, _id: 1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .toArray(),
+    ]);
+    return response.json({
+      customers: records.map((customer) => ({
+        id: String(customer._id),
+        name: firstText(customer.name, customer.fullName) || "Customer",
+        email: firstText(customer.email),
+        phoneNumber: firstText(customer.phoneNumber),
+        image: typeof customer.image === "string" ? customer.image : null,
+        isActive: customer.isActive !== false,
+        createdAt: requestDate(customer.createdAt),
+      })),
+      pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
+    });
+  } catch (error) {
+    console.error("Failed to load Admin Customer accounts.", error);
+    return response.status(503).json({ message: "Customer accounts are temporarily unavailable." });
   }
 });
 
@@ -1900,10 +1966,24 @@ app.get("/api/customer/payments", requireRole("customer"), async (request, respo
         requestNumber: 1, referenceNumber: 1, trackingId: 1, payment: 1, payments: 1,
         paymentStatus: 1, payment_status: 1, paymentMethod: 1, payment_method: 1, transactionId: 1, transaction_id: 1, txnId: 1, tran_id: 1, bank_tran_id: 1, val_id: 1, paymentIntentId: 1,
         paymentDate: 1, paidAt: 1, amountPaid: 1, paidAmount: 1, paymentAmount: 1,
-        paymentCurrency: 1, currency: 1, finalCollectionFee: 1, finalFee: 1, collectionFee: 1,
+        paymentCurrency: 1, currency: 1, finalCollectionFee: 1, finalFee: 1, finalAmount: 1, totalFee: 1, collectionFee: 1,
+        finalCollectionFeeCurrency: 1, status: 1, requestStatus: 1, collectionStatus: 1,
         estimatedTotalFee: 1, createdAt: 1,
       })
       .toArray();
+
+    const payableRequests = ownedRequests
+      .filter((record) => requestStatus(record) === "awaiting payment"
+        && canonicalPaymentStatus(record.paymentStatus, record.payment_status, record.payment?.status) !== "PAID")
+      .map((record) => ({
+        requestId: String(record._id),
+        requestNumber: firstText(record.requestNumber, record.referenceNumber, record.trackingId) || String(record._id),
+        amount: optionalAmount(record.finalCollectionFee, record.finalFee, record.collectionFee, record.totalFee, record.finalAmount),
+        currency: firstText(record.finalCollectionFeeCurrency, record.currency, record.paymentCurrency) || "BDT",
+        paymentStatus: canonicalPaymentStatus(record.paymentStatus, record.payment_status, record.payment?.status),
+        paymentMethod: firstText(record.paymentMethod, record.payment?.method) || null,
+        cashPaymentStatus: firstText(record.payment?.cashConfirmationStatus) || null,
+      }));
 
     const requestsByReference = new Map();
     const requestIds = [];
@@ -1961,10 +2041,83 @@ app.get("/api/customer/payments", requireRole("customer"), async (request, respo
     }
 
     records.sort((a, b) => (b.paymentDate ? new Date(b.paymentDate).getTime() : 0) - (a.paymentDate ? new Date(a.paymentDate).getTime() : 0));
-    return response.json({ payments: records });
+    return response.json({ payments: records, payableRequests });
   } catch (error) {
     console.error("Failed to load customer payment history.", error);
     return response.status(503).json({ message: "Your payment history is temporarily unavailable." });
+  }
+});
+
+app.post("/api/customer/payments/cash", requireRole("customer"), async (request, response) => {
+  response.set("Cache-Control", "no-store");
+  const requestId = typeof request.body?.requestId === "string" ? request.body.requestId.trim() : "";
+  if (!ObjectId.isValid(requestId)) return response.status(400).json({ message: "Choose a valid collection request for cash payment." });
+
+  try {
+    const collection = mongoDatabase.collection("collectionRequests");
+    const ownerFilter = customerRequestOwnerFilter(request.authUser.id);
+    const record = await collection.findOne({ $and: [ownerFilter, { _id: new ObjectId(requestId) }] });
+    if (!record) return response.status(404).json({ message: "Collection request not found." });
+    if (requestStatus(record) !== "awaiting payment") return response.status(409).json({ message: "Cash payment is available only after the Operator confirms the final fee." });
+    if (isRequestPaid(record)) return response.status(409).json({ message: "This collection request has already been paid." });
+    const finalAmount = optionalAmount(record.finalCollectionFee, record.finalFee, record.collectionFee, record.totalFee, record.finalAmount);
+    if (finalAmount === null || finalAmount <= 0) return response.status(409).json({ message: "The confirmed final fee is missing or invalid." });
+
+    if (firstText(record.payment?.method).toLowerCase() === "cash"
+      && firstText(record.payment?.cashConfirmationStatus).toUpperCase() === "REQUESTED") {
+      return response.json({ message: "Your cash payment is already awaiting confirmation from the assigned Operator.", paymentStatus: "PENDING" });
+    }
+
+    const previousSessionId = firstText(record.paymentCheckoutSessionId, record.payment?.checkoutSessionId);
+    if (previousSessionId) {
+      if (!stripeClient) return response.status(409).json({ message: "A previous card checkout needs to expire before cash can be selected. Ask the Operator to refresh the payment status." });
+      const previousSession = await stripeClient.checkout.sessions.retrieve(previousSessionId);
+      if (previousSession.payment_status === "paid") {
+        await finalizeStripeCheckoutSession(previousSession, request.authUser.id);
+        return response.status(409).json({ message: "This collection request has already been paid by card." });
+      }
+      if (previousSession.status === "complete") return response.status(409).json({ message: "The previous card payment is still being verified. Refresh and try again shortly." });
+      if (previousSession.status === "open") await stripeClient.checkout.sessions.expire(previousSessionId);
+    }
+
+    const operatorId = firstText(record.operatorId, record.assignedOperatorId, record.assignedOperator?.id, record.operator?.id, record.operator?.userId);
+    if (!operatorId) return response.status(409).json({ message: "This request has no assigned Operator to confirm a cash payment." });
+    const now = new Date();
+    const currency = firstText(record.finalCollectionFeeCurrency, record.currency, record.paymentCurrency) || "BDT";
+    const result = await collection.updateOne({
+      $and: [ownerFilter, { _id: record._id }, requestStatusFilter("AWAITING_PAYMENT"), { paymentStatus: { $nin: ["PAID", "paid"] } }, { $or: [{ paymentCheckoutLockExpiresAt: { $exists: false } }, { paymentCheckoutLockExpiresAt: { $lte: now } }] }],
+    }, {
+      $set: {
+        paymentStatus: "PENDING",
+        paymentMethod: "cash",
+        payment: { method: "cash", status: "PENDING", amount: finalAmount, currency, cashConfirmationStatus: "REQUESTED", cashRequestedAt: now, createdAt: now },
+        updatedAt: now,
+      },
+      $unset: { paymentCheckoutSessionId: "", paymentCheckoutCreatedAt: "", paymentCheckoutLockToken: "", paymentCheckoutLockExpiresAt: "" },
+    });
+    if (!result.matchedCount) return response.status(409).json({ message: "The request payment status changed. Refresh and try again." });
+
+    const requestNumber = firstText(record.requestNumber, record.referenceNumber, record.trackingId) || String(record._id);
+    let notificationSaved = true;
+    try {
+      await insertInAppNotifications([{
+        userId: operatorId,
+        recipientRole: "operator",
+        type: "CASH_PAYMENT_REQUESTED",
+        title: "Cash payment needs confirmation",
+        message: `The Customer reports paying cash for request ${requestNumber}. Confirm only after receiving the exact final fee.`,
+        requestId: String(record._id),
+        requestNumber,
+        href: `/operator/requests/${record._id}`,
+      }]);
+    } catch (notificationError) {
+      notificationSaved = false;
+      console.error("Cash payment was requested, but Operator notification could not be saved.", notificationError);
+    }
+    return response.json({ message: notificationSaved ? "Cash payment requested. Pay the assigned Operator in person; the request will be marked paid after they confirm receipt." : "Cash payment requested, but the Operator could not be notified. Contact them before handing over cash.", paymentStatus: "PENDING", notificationSaved });
+  } catch (error) {
+    console.error("Failed to request a cash collection payment.", error);
+    return response.status(503).json({ message: "Cash payment could not be requested right now. Please try again." });
   }
 });
 
@@ -1982,6 +2135,10 @@ app.post("/api/customer/payments/checkout", requireRole("customer"), async (requ
     if (!record) return response.status(404).json({ message: "Collection request not found." });
     if (requestStatus(record) !== "awaiting payment") return response.status(409).json({ message: "Payment is available only after the Operator confirms the final fee." });
     if (isRequestPaid(record)) return response.status(409).json({ message: "This collection request has already been paid." });
+    if (firstText(record.paymentMethod, record.payment?.method).toLowerCase() === "cash"
+      && firstText(record.payment?.cashConfirmationStatus).toUpperCase() === "REQUESTED") {
+      return response.status(409).json({ message: "Cash payment is awaiting confirmation from the assigned Operator. Contact them before starting card checkout." });
+    }
 
     const amount = optionalAmount(record.finalCollectionFee, record.finalFee, record.collectionFee, record.totalFee, record.finalAmount);
     const currency = firstText(record.finalCollectionFeeCurrency, record.currency, record.paymentCurrency) || "BDT";
@@ -2058,7 +2215,6 @@ app.post("/api/customer/payments/checkout", requireRole("customer"), async (requ
     const appUrl = frontendUrl.replace(/\/+$/, "");
     const session = await stripeClient.checkout.sessions.create({
       mode: "payment",
-      payment_method_types: ["card"],
       customer_email: request.authUser.email || undefined,
       client_reference_id: String(record._id),
       line_items: [{
@@ -2097,8 +2253,39 @@ app.post("/api/customer/payments/checkout", requireRole("customer"), async (requ
     if (checkoutLockToken) {
       await collection.updateOne({ _id: new ObjectId(requestId), paymentCheckoutLockToken: checkoutLockToken }, { $unset: { paymentCheckoutLockToken: "", paymentCheckoutLockExpiresAt: "" } }).catch(() => {});
     }
-    console.error("Failed to create a Stripe collection payment session.", error);
-    return response.status(503).json({ message: error instanceof Error && error.message.includes("Stripe") ? error.message : "The payment session could not be created right now. Please try again." });
+    const stripeErrorType = typeof error?.type === "string" ? error.type : "";
+    const stripeErrorCode = typeof error?.code === "string" ? error.code : "";
+    const stripeRequestId = typeof error?.requestId === "string" ? error.requestId : null;
+    const stripeMessage = typeof error?.message === "string" ? error.message : "";
+    console.error("Failed to create a Stripe collection payment session.", {
+      type: stripeErrorType || error?.name || "UnknownError",
+      code: stripeErrorCode || null,
+      statusCode: Number.isInteger(error?.statusCode) ? error.statusCode : null,
+      requestId: stripeRequestId,
+      message: stripeMessage || "No error message was provided.",
+    });
+
+    const isStripeError = stripeErrorType.startsWith("Stripe") || Boolean(stripeErrorCode);
+    let message = "The payment service could not create a checkout session. Please try again shortly.";
+    if (stripeErrorType === "StripeAuthenticationError") {
+      message = "Stripe rejected the server credentials. Check that the backend STRIPE_SECRET_KEY is a valid key for the current Stripe mode.";
+    } else if (stripeErrorType === "StripeInvalidRequestError") {
+      message = "Stripe rejected the checkout details. Confirm the final fee and currency are valid for your Stripe account.";
+    } else if (stripeErrorType === "StripeRateLimitError" || stripeErrorType === "StripeAPIError" || stripeErrorType === "StripeConnectionError") {
+      message = "Stripe is temporarily unavailable. Please wait a moment and try again.";
+    } else if (!isStripeError) {
+      message = "The server could not prepare the payment session. Check that the API and database are connected, then try again.";
+    }
+
+    // In local development, surface Stripe's safe API message to the UI so a
+    // misconfigured account/currency can be diagnosed without exposing secrets.
+    if (process.env.NODE_ENV !== "production" && isStripeError && stripeMessage) {
+      message += ` Details: ${stripeMessage}`;
+    }
+    return response.status(stripeErrorType === "StripeInvalidRequestError" ? 502 : 503).json({
+      message,
+      ...(stripeRequestId ? { requestId: stripeRequestId } : {}),
+    });
   }
 });
 
@@ -2453,6 +2640,8 @@ app.get("/api/operator/requests/:id", requireRole("operator"), async (request, r
       finalCollectionFeeCurrency: firstText(record.finalCollectionFeeCurrency) || null,
       finalFeeConfirmedAt: requestDate(record.finalFeeConfirmedAt),
       paymentStatus: canonicalPaymentStatus(record.paymentStatus, record.payment?.status),
+      paymentMethod: firstText(record.paymentMethod, record.payment?.method) || null,
+      cashPaymentStatus: firstText(record.payment?.cashConfirmationStatus) || null,
       processingStatus: firstText(record.processingStatus) || "PENDING",
       collectionStartedAt: requestCollectionStartDate(record),
     } });
@@ -2770,6 +2959,82 @@ app.post("/api/operator/requests/:id/confirm-final-fee", requireRole("operator")
   } catch (error) {
     console.error("Failed to confirm operator final fee.", error);
     return response.status(503).json({ message: "The final collection fee could not be confirmed right now." });
+  }
+});
+
+app.patch("/api/operator/requests/:id/confirm-cash-payment", requireRole("operator"), async (request, response) => {
+  response.set("Cache-Control", "no-store");
+  const requestId = typeof request.params.id === "string" ? request.params.id : "";
+  if (!ObjectId.isValid(requestId)) return response.status(404).json({ message: "Assigned request not found." });
+
+  try {
+    const database = mongoDatabase;
+    const ownerFilter = { $and: [operatorAssignmentFilter(request.authUser.id), { _id: new ObjectId(requestId) }] };
+    const record = await database.collection("collectionRequests").findOne(ownerFilter);
+    if (!record) return response.status(404).json({ message: "Assigned request not found." });
+    if (requestStatus(record) !== "awaiting payment") return response.status(409).json({ message: "This request is not awaiting payment." });
+    if (canonicalPaymentStatus(record.paymentStatus, record.payment?.status) === "PAID") return response.status(409).json({ message: "This request has already been paid." });
+    if (firstText(record.paymentMethod, record.payment?.method).toLowerCase() !== "cash"
+      || firstText(record.payment?.cashConfirmationStatus).toUpperCase() !== "REQUESTED") {
+      return response.status(409).json({ message: "There is no pending cash payment request to confirm." });
+    }
+
+    const amount = optionalAmount(record.finalCollectionFee, record.finalFee, record.collectionFee, record.totalFee, record.finalAmount);
+    if (amount === null || amount <= 0) return response.status(409).json({ message: "The confirmed final fee is missing or invalid." });
+    const now = new Date();
+    const currency = firstText(record.finalCollectionFeeCurrency, record.currency, record.paymentCurrency) || "BDT";
+    const requestNumber = firstText(record.requestNumber, record.referenceNumber, record.trackingId) || String(record._id);
+    const transactionId = `CASH-${randomUUID()}`;
+    const payment = {
+      ...record.payment,
+      method: "cash",
+      status: "PAID",
+      paymentStatus: "PAID",
+      amount,
+      currency,
+      transactionId,
+      paidAt: now,
+      cashConfirmationStatus: "CONFIRMED",
+      cashConfirmedAt: now,
+      cashConfirmedBy: request.authUser.id,
+    };
+    const saved = await database.collection("collectionRequests").updateOne({
+      $and: [ownerFilter, requestStatusFilter("AWAITING_PAYMENT"), { paymentStatus: { $ne: "PAID" } }, { "payment.method": { $regex: /^cash$/i } }, { "payment.cashConfirmationStatus": "REQUESTED" }],
+    }, {
+      $set: { status: "PAID", paymentStatus: "PAID", paymentMethod: "cash", payment, transactionId, paymentDate: now, updatedAt: now },
+    });
+    if (!saved.matchedCount) return response.status(409).json({ message: "The request payment changed before cash receipt was confirmed. Refresh and check its current status." });
+
+    try {
+      await database.collection("payments").updateOne({ _id: transactionId }, {
+        $set: { requestId: String(record._id), requestNumber, customerId: firstText(record.customerId, record.userId, record.customer_id, record.customer?.userId, record.customer?.id, record.customer?._id?.toString?.()), transactionId, paymentMethod: "cash", method: "cash", provider: "cash", amount, currency, status: "PAID", paymentStatus: "PAID", paymentDate: now, paidAt: now, updatedAt: now },
+        $setOnInsert: { _id: transactionId, createdAt: now },
+      }, { upsert: true });
+    } catch (historyError) {
+      console.error("Cash payment was confirmed on the request, but the separate payment history row could not be saved.", historyError);
+    }
+
+    const customerId = firstText(record.customerId, record.userId, record.customer_id, record.customer?.userId, record.customer?.id, record.customer?._id?.toString?.());
+    let notificationSaved = true;
+    try {
+      await insertInAppNotifications([{
+        userId: customerId,
+        recipientRole: "customer",
+        type: "PAYMENT_COMPLETED",
+        title: "Cash payment confirmed",
+        message: `Cash payment for request ${requestNumber} has been confirmed by the assigned Operator.`,
+        requestId: String(record._id),
+        requestNumber,
+        href: `/dashboard/requests/${record._id}`,
+      }]);
+    } catch (notificationError) {
+      notificationSaved = false;
+      console.error("Cash payment was confirmed, but Customer notification could not be saved.", notificationError);
+    }
+    return response.json({ message: notificationSaved ? "Cash receipt confirmed and the request marked paid." : "Cash receipt confirmed, but the Customer notification could not be saved.", status: "PAID", paymentStatus: "PAID", amount, currency, transactionId, notificationSaved });
+  } catch (error) {
+    console.error("Failed to confirm cash payment receipt.", error);
+    return response.status(503).json({ message: "Cash receipt could not be confirmed right now." });
   }
 });
 
@@ -3586,7 +3851,7 @@ app.patch("/api/admin/requests/:id/approve", requireRole("admin"), async (reques
   try {
     const [record, operator] = await Promise.all([
       mongoDatabase.collection("collectionRequests").findOne({ _id: new ObjectId(requestId) }),
-      mongoDatabase.collection("user").findOne({ _id: operatorId, role: { $regex: /^operator$/i }, isActive: { $ne: false } }, { projection: { name: 1, email: 1, phoneNumber: 1, isActive: 1 } }),
+      mongoDatabase.collection("user").findOne({ ...userIdFilter(operatorId), role: { $regex: /^operator$/i }, isActive: { $ne: false } }, { projection: { name: 1, email: 1, phoneNumber: 1, isActive: 1 } }),
     ]);
     if (!record) return response.status(404).json({ message: "Collection request not found." });
     if (!operator) return response.status(400).json({ message: "Choose an active Operator account." });
@@ -3628,7 +3893,7 @@ app.patch("/api/admin/requests/:id/assign", requireRole("admin"), async (request
   try {
     const [record, operator] = await Promise.all([
       mongoDatabase.collection("collectionRequests").findOne({ _id: new ObjectId(requestId) }),
-      mongoDatabase.collection("user").findOne({ _id: operatorId, role: { $regex: /^operator$/i }, isActive: { $ne: false } }, { projection: { name: 1, email: 1, phoneNumber: 1 } }),
+      mongoDatabase.collection("user").findOne({ ...userIdFilter(operatorId), role: { $regex: /^operator$/i }, isActive: { $ne: false } }, { projection: { name: 1, email: 1, phoneNumber: 1 } }),
     ]);
     if (!record) return response.status(404).json({ message: "Collection request not found." });
     if (!operator) return response.status(400).json({ message: "Choose an active Operator account." });
