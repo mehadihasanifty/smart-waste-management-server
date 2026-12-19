@@ -10,6 +10,37 @@ import { toNodeHandler } from "better-auth/node";
 import { GridFSBucket, MongoClient, ObjectId } from "mongodb";
 import multer from "multer";
 import Stripe from "stripe";
+import { v2 as cloudinary } from "cloudinary";
+
+const cloudinaryEnabled = Boolean(process.env.CLOUDINARY_URL
+  || (process.env.CLOUDINARY_CLOUD_NAME && process.env.CLOUDINARY_API_KEY && process.env.CLOUDINARY_API_SECRET));
+
+if (cloudinaryEnabled && !process.env.CLOUDINARY_URL) {
+  cloudinary.config({
+    cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
+    api_key: process.env.CLOUDINARY_API_KEY,
+    api_secret: process.env.CLOUDINARY_API_SECRET,
+  });
+}
+
+function uploadCategoryToCloudinary(file) {
+  return new Promise((resolve, reject) => {
+    const stream = cloudinary.uploader.upload_stream(
+      { folder: "wastoria/categories", resource_type: "image" },
+      (error, result) => error || !result ? reject(error || new Error("Image upload failed.")) : resolve(result),
+    );
+    stream.end(file.buffer);
+  });
+}
+
+async function discardNewCategoryImage(image) {
+  if (!image) return;
+  if (image.cloudinaryId) {
+    await cloudinary.uploader.destroy(image.cloudinaryId).catch(() => {});
+  } else if (image.id) {
+    await new GridFSBucket(mongoDatabase, { bucketName: "wasteCategories" }).delete(image.id).catch(() => {});
+  }
+}
 
 function requiredEnv(name) {
   const value = process.env[name];
@@ -978,6 +1009,10 @@ function categoryFieldsFromBody(body, existing = {}) {
 async function saveCategoryImage(request, file) {
   if (!file) return null;
   if (!hasValidImageSignature(file)) throw new Error("Upload a valid JPEG, PNG, or WebP category image.");
+  if (cloudinaryEnabled) {
+    const result = await uploadCategoryToCloudinary(file);
+    return { id: null, cloudinaryId: result.public_id, url: result.secure_url };
+  }
   const bucket = new GridFSBucket(mongoDatabase, { bucketName: "wasteCategories" });
   const upload = bucket.openUploadStream(`${Date.now()}-${file.originalname.replace(/[\\/\0]/g, "_")}`, {
     contentType: file.mimetype,
@@ -1330,7 +1365,7 @@ app.get("/api/admin/categories", requireRole("admin"), async (_request, response
 });
 
 app.post("/api/admin/categories", requireRole("admin"), parseCategoryImageUpload, async (request, response) => {
-  let uploadedImageId = null;
+  let uploadedImage = null;
   try {
     const fields = categoryFieldsFromBody(request.body ?? {});
     if (fields.error) return response.status(400).json({ message: fields.error });
@@ -1344,7 +1379,7 @@ app.post("/api/admin/categories", requireRole("admin"), parseCategoryImageUpload
     let imageUrl = submittedImageUrl || null;
     if (request.file) {
       const image = await saveCategoryImage(request, request.file);
-      uploadedImageId = image.id;
+      uploadedImage = image;
       imageUrl = image.url;
     }
     const timestamp = new Date();
@@ -1360,7 +1395,7 @@ app.post("/api/admin/categories", requireRole("admin"), parseCategoryImageUpload
     const result = await mongoDatabase.collection("categories").insertOne(category);
     return response.status(201).json({ message: "Waste category created.", category: { ...toPublicCategory({ ...category, _id: result.insertedId }), isActive: category.isActive, createdAt: timestamp.toISOString(), updatedAt: timestamp.toISOString() } });
   } catch (error) {
-    if (uploadedImageId) await new GridFSBucket(mongoDatabase, { bucketName: "wasteCategories" }).delete(uploadedImageId).catch(() => {});
+    await discardNewCategoryImage(uploadedImage);
     console.error("Failed to create Admin waste category.", error);
     const invalidImage = error instanceof Error && error.message.startsWith("Upload a valid");
     return response.status(invalidImage ? 400 : 503).json({ message: invalidImage ? error.message : "The waste category could not be created." });
@@ -1370,7 +1405,7 @@ app.post("/api/admin/categories", requireRole("admin"), parseCategoryImageUpload
 app.put("/api/admin/categories/:id", requireRole("admin"), parseCategoryImageUpload, async (request, response) => {
   const categoryId = typeof request.params.id === "string" ? request.params.id : "";
   if (!ObjectId.isValid(categoryId)) return response.status(404).json({ message: "Waste category not found." });
-  let uploadedImageId = null;
+  let uploadedImage = null;
   try {
     const collection = mongoDatabase.collection("categories");
     const existing = await collection.findOne({ _id: new ObjectId(categoryId) });
@@ -1387,7 +1422,7 @@ app.put("/api/admin/categories/:id", requireRole("admin"), parseCategoryImageUpl
     let imageUrl = submittedImageUrl || categoryImageUrl(existing);
     if (request.file) {
       const image = await saveCategoryImage(request, request.file);
-      uploadedImageId = image.id;
+      uploadedImage = image;
       imageUrl = image.url;
     }
     const updatedAt = new Date();
@@ -1402,7 +1437,7 @@ app.put("/api/admin/categories/:id", requireRole("admin"), parseCategoryImageUpl
     const category = { ...existing, ...updates };
     return response.json({ message: "Waste category updated.", category: { ...toPublicCategory(category), isActive: category.isActive, createdAt: requestDate(category.createdAt), updatedAt: updatedAt.toISOString() } });
   } catch (error) {
-    if (uploadedImageId) await new GridFSBucket(mongoDatabase, { bucketName: "wasteCategories" }).delete(uploadedImageId).catch(() => {});
+    await discardNewCategoryImage(uploadedImage);
     console.error("Failed to update Admin waste category.", error);
     const invalidImage = error instanceof Error && error.message.startsWith("Upload a valid");
     return response.status(invalidImage ? 400 : 503).json({ message: invalidImage ? error.message : "The waste category could not be updated." });
@@ -1672,6 +1707,17 @@ app.post(
       };
 
       await database.collection("collectionRequests").insertOne(collectionRequest);
+      try {
+        const admins = await database.collection("user")
+          .find({ role: { $regex: /^admin$/i }, isActive: { $ne: false } }, { projection: { _id: 1 } }).toArray();
+        await insertInAppNotifications(admins.map((admin) => ({
+          userId: String(admin._id), recipientRole: "admin", type: "REQUEST_CREATED",
+          title: "New collection request", message: `Request ${requestNumber} is ready for review.`,
+          requestId: requestId.toString(), requestNumber, href: `/admin/requests/${requestId}`,
+        })));
+      } catch (notificationError) {
+        console.error("The request was saved, but the Admin notification could not be saved.", notificationError);
+      }
       return response.status(201).json({
         message: "Your collection request has been submitted for Admin review.",
         request: {
@@ -2606,6 +2652,18 @@ app.post(
       if (!result.matchedCount) {
         if (proofFileId) await new GridFSBucket(database, { bucketName: "collectionProofImages" }).delete(new ObjectId(proofFileId));
         return response.status(409).json({ message: "The request status changed before collection details were saved. Refresh and try again." });
+      }
+
+      try {
+        const customerId = firstText(record.customerId, record.userId, record.customer?.userId, record.customer?.id);
+        const requestNumber = firstText(record.requestNumber, record.referenceNumber, record.trackingId) || requestId;
+        await insertInAppNotifications([{
+          userId: customerId, recipientRole: "customer", type: "WASTE_COLLECTED",
+          title: "Waste collection recorded", message: `Collection details for request ${requestNumber} have been recorded.`,
+          requestId, requestNumber, href: `/dashboard/requests/${requestId}`,
+        }]);
+      } catch (notificationError) {
+        console.error("Collection details were saved, but the notification could not be saved.", notificationError);
       }
 
       return response.json({
