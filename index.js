@@ -2308,7 +2308,10 @@ app.get("/api/operator/requests", requireRole("operator"), async (request, respo
 
   try {
     const database = mongoDatabase;
-    const records = await database.collection("collectionRequests")
+    const listPage = request.query.page
+      ? await collectionListPage(database.collection("collectionRequests"), operatorAssignmentFilter(request.authUser.id), request.query)
+      : null;
+    const records = listPage?.records ?? await database.collection("collectionRequests")
       .find(operatorAssignmentFilter(request.authUser.id))
       .project({
         requestNumber: 1, referenceNumber: 1, trackingId: 1,
@@ -2364,7 +2367,7 @@ app.get("/api/operator/requests", requireRole("operator"), async (request, respo
       };
     });
 
-    return response.json({ requests });
+    return response.json({ requests, ...(listPage ? { pagination: listPage.pagination } : {}) });
   } catch (error) {
     console.error("Failed to load operator assigned requests.", error);
     return response.status(503).json({ message: "Assigned requests are temporarily unavailable." });
@@ -2947,103 +2950,180 @@ app.post("/api/operator/recycling/:id/complete", requireRole("operator"), async 
   }
 });
 
+// Shared pagination for collection lists. Existing callers without a page retain their current response.
+async function collectionListPage(collection, baseFilter, query = {}) {
+  const page = Math.max(1, Math.min(100000, Number.parseInt(String(query.page || "1"), 10) || 1));
+  const limit = Math.max(1, Math.min(50, Number.parseInt(String(query.limit || "12"), 10) || 12));
+  const term = typeof query.q === "string" ? query.q.trim().slice(0, 120) : "";
+  const literal = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const filters = [];
+  if (literal) filters.push({ $or: [
+    "requestNumber", "referenceNumber", "customer.name", "customerName", "customer.email",
+    "pickup.address", "pickup.serviceAreaName", "pickup.city", "items.categoryName", "__listCustomer", "__listEmail",
+  ].map((field) => ({ [field]: { $regex: literal, $options: "i" } })) });
+  if (typeof query.status === "string" && /^[a-z_ ]{1,30}$/i.test(query.status)) {
+    filters.push({ __listStatus: query.status.toUpperCase().replace(/\s+/g, "_") });
+  }
+  if (typeof query.paymentStatus === "string" && ["UNPAID", "PENDING", "PAID", "FAILED"].includes(query.paymentStatus.toUpperCase())) {
+    filters.push({ __listPayment: query.paymentStatus.toUpperCase() });
+  }
+  const sorts = {
+    newest: { createdAt: -1, _id: -1 }, oldest: { createdAt: 1, _id: 1 },
+    updated: { updatedAt: -1, _id: -1 }, number: { requestNumber: 1, _id: 1 },
+    customer: { __listCustomer: 1, _id: 1 },
+  };
+  const sort = Object.hasOwn(sorts, query.sort) ? sorts[query.sort] : sorts.newest;
+  const pipeline = [
+    { $match: baseFilter },
+    { $set: {
+      __listCustomerIds: { $let: { vars: { id: { $ifNull: ["$customerId", { $ifNull: ["$userId", "$customer.userId"] }] } },
+        in: { $filter: { input: ["$$id", { $convert: { input: "$$id", to: "objectId", onError: null, onNull: null } }], as: "id", cond: { $ne: ["$$id", null] } } } } },
+    } },
+    { $lookup: { from: "user", localField: "__listCustomerIds", foreignField: "_id",
+      pipeline: [{ $project: { name: 1, fullName: 1, email: 1 } }], as: "__listUser" } },
+    { $set: {
+      __listStatus: { $replaceAll: { input: { $replaceAll: { input: { $toUpper: { $ifNull: ["$status", { $ifNull: ["$requestStatus", { $ifNull: ["$collectionStatus", ""] }] }] } }, find: " ", replacement: "_" } }, find: "-", replacement: "_" } },
+      __listPayment: { $toUpper: { $ifNull: ["$paymentStatus", { $ifNull: ["$payment.status", ""] }] } },
+      __listCustomer: { $toLower: { $ifNull: ["$customer.name", { $ifNull: ["$customerName", { $ifNull: [{ $arrayElemAt: ["$__listUser.name", 0] }, ""] }] }] } },
+      __listEmail: { $ifNull: [{ $arrayElemAt: ["$__listUser.email", 0] }, ""] },
+    } },
+    ...(filters.length ? [{ $match: { $and: filters } }] : []),
+    { $facet: {
+      records: [{ $sort: sort }, { $skip: (page - 1) * limit }, { $limit: limit }, { $unset: ["__listStatus", "__listPayment", "__listCustomer", "__listEmail", "__listUser", "__listCustomerIds"] }],
+      count: [{ $count: "total" }],
+    } },
+  ];
+  const [result] = await collection.aggregate(pipeline).toArray();
+  const total = result?.count?.[0]?.total ?? 0;
+  return { records: result?.records ?? [], pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) } };
+}
+
+function analyticsNumber(value) {
+  return { $convert: { input: value, to: "double", onError: 0, onNull: 0 } };
+}
+
+function analyticsDate(value) {
+  return { $convert: { input: value, to: "date", onError: null, onNull: null } };
+}
+
+function analyticsSumItems(field) {
+  return { $sum: { $map: { input: "$__items", as: "item", in: analyticsNumber("$$item." + field) } } };
+}
+
+async function adminDashboardAggregates() {
+  const now = new Date();
+  const firstMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 11, 1));
+  const monthKey = (date) => date.toISOString().slice(0, 7);
+  const months = Array.from({ length: 12 }, (_, index) => {
+    const date = new Date(Date.UTC(firstMonth.getUTCFullYear(), firstMonth.getUTCMonth() + index, 1));
+    return { key: monthKey(date), month: date.toLocaleString("en", { month: "short", timeZone: "UTC" }) };
+  });
+  const monthGroup = (field) => ({ $dateToString: { date: field, format: "%Y-%m", timezone: "UTC" } });
+  const [customerCount, operatorCount, rows] = await Promise.all([
+    mongoDatabase.collection("user").countDocuments({ role: { $regex: /^customer$/i } }),
+    mongoDatabase.collection("user").countDocuments({ role: { $regex: /^operator$/i } }),
+    mongoDatabase.collection("collectionRequests").aggregate([
+      { $set: {
+        __items: { $cond: [{ $isArray: "$items" }, "$items", []] },
+        __status: { $replaceAll: { input: { $toUpper: { $ifNull: ["$status", { $ifNull: ["$requestStatus", "UNKNOWN"] }] } }, find: " ", replacement: "_" } },
+        __created: analyticsDate({ $ifNull: ["$createdAt", "$requestedAt"] }),
+        __collected: analyticsDate({ $ifNull: ["$collectedAt", "$collectionDate"] }),
+        __paidDate: analyticsDate({ $ifNull: ["$paidAt", { $ifNull: ["$paymentDate", "$payment.paidAt"] }] }),
+        __paid: { $toUpper: { $ifNull: ["$paymentStatus", ""] } },
+        __currency: { $toUpper: { $ifNull: ["$finalCollectionFeeCurrency", { $ifNull: ["$paymentCurrency", { $ifNull: ["$currency", "UNSPECIFIED"] }] }] } },
+        __amount: analyticsNumber({ $ifNull: ["$amountPaid", { $ifNull: ["$paidAmount", { $ifNull: ["$payment.amount", "$finalCollectionFee"] }] }] }),
+        __area: { $ifNull: ["$pickup.serviceAreaName", { $ifNull: ["$pickup.city", { $ifNull: ["$serviceAreaName", "Unspecified"] }] }] },
+      } },
+      { $set: {
+        __weight: { $cond: [{ $gt: [{ $size: "$__items" }, 0] }, analyticsSumItems("actualWeightKg"),
+          analyticsNumber({ $ifNull: ["$actualTotalWeightKg", "$collectedWeightKg"] })] },
+        __recyclable: analyticsSumItems("recycling.recyclableWeightKg"),
+        __nonRecyclable: analyticsSumItems("recycling.nonRecyclableWeightKg"),
+      } },
+      { $facet: {
+        totals: [{ $group: {
+          _id: null, requests: { $sum: 1 },
+          pending: { $sum: { $cond: [{ $in: ["$__status", ["REQUESTED", "PENDING", "AWAITING_APPROVAL"]] }, 1, 0] } },
+          scheduled: { $sum: { $cond: [{ $eq: ["$__status", "SCHEDULED"] }, 1, 0] } },
+          completed: { $sum: { $cond: [{ $eq: ["$__status", "COMPLETED"] }, 1, 0] } },
+          weight: { $sum: "$__weight" }, recyclable: { $sum: "$__recyclable" }, nonRecyclable: { $sum: "$__nonRecyclable" },
+        } }],
+        status: [{ $group: { _id: "$__status", value: { $sum: 1 } } }, { $sort: { value: -1 } }],
+        categories: [
+          { $unwind: "$__items" },
+          { $group: { _id: { $ifNull: ["$__items.categoryName", { $ifNull: ["$__items.name", "Unspecified"] }] },
+            weight: { $sum: analyticsNumber("$__items.actualWeightKg") }, count: { $sum: 1 } } },
+          { $sort: { weight: -1, _id: 1 } },
+        ],
+        monthlyRequests: [{ $match: { __created: { $gte: firstMonth } } }, { $group: { _id: monthGroup("$__created"), value: { $sum: 1 } } }],
+        monthlyCollection: [{ $match: { __collected: { $gte: firstMonth } } },
+          { $group: { _id: monthGroup("$__collected"), requests: { $sum: 1 }, weight: { $sum: "$__weight" } } }, { $sort: { _id: 1 } }],
+        revenueTotals: [{ $match: { __paid: "PAID" } }, { $group: { _id: "$__currency", amount: { $sum: "$__amount" } } }],
+        revenue: [{ $match: { __paid: "PAID", __paidDate: { $ne: null } } },
+          { $group: { _id: { currency: "$__currency", month: monthGroup("$__paidDate") }, amount: { $sum: "$__amount" } } },
+          { $sort: { "_id.month": 1 } }],
+        areas: [{ $group: { _id: "$__area", requests: { $sum: 1 }, weight: { $sum: "$__weight" },
+          collected: { $sum: { $cond: [{ $ne: ["$__collected", null] }, 1, 0] } } } }, { $sort: { weight: -1, _id: 1 } }],
+        centers: [
+          { $unwind: "$__items" },
+          { $match: { "__items.recycling.processingStatus": "PROCESSED", "__items.recycling.recyclingCenter.id": { $type: "string", $ne: "" } } },
+          { $group: { _id: { center: "$__items.recycling.recyclingCenter.id", request: "$_id" },
+            name: { $first: "$__items.recycling.recyclingCenter.name" },
+            recyclable: { $sum: analyticsNumber("$__items.recycling.recyclableWeightKg") },
+            nonRecyclable: { $sum: analyticsNumber("$__items.recycling.nonRecyclableWeightKg") } } },
+          { $group: { _id: "$_id.center", name: { $first: "$name" }, requests: { $sum: 1 },
+            recyclable: { $sum: "$recyclable" }, nonRecyclable: { $sum: "$nonRecyclable" } } },
+          { $sort: { recyclable: -1, _id: 1 } },
+        ],
+      } },
+    ], { allowDiskUse: true }).toArray(),
+  ]);
+  const data = rows[0] ?? {};
+  const totals = data.totals?.[0] ?? {};
+  const round = (value) => Math.round((value || 0) * 100) / 100;
+  const revenueTotals = new Map();
+  for (const row of data.revenueTotals ?? []) revenueTotals.set(row._id, row.amount);
+  const currency = revenueTotals.size === 1 ? [...revenueTotals.keys()][0] : null;
+  const revenueByCurrency = [...revenueTotals].map(([name, amount]) => ({ currency: name, amount: round(amount) }));
+  const requestMonths = new Map((data.monthlyRequests ?? []).map((row) => [row._id, row.value]));
+  const revenueMonths = new Map((data.revenue ?? []).filter((row) => row._id.currency === currency).map((row) => [row._id.month, row.amount]));
+  const distribution = (items) => (items ?? []).map((row) => ({ name: row._id, value: round(row.value) }));
+  return {
+    stats: {
+      totalCustomers: customerCount, totalOperators: operatorCount, totalCollectionRequests: totals.requests ?? 0,
+      pendingRequests: totals.pending ?? 0, scheduledPickups: totals.scheduled ?? 0, completedRequests: totals.completed ?? 0,
+      totalWasteCollectedKg: round(totals.weight), totalRecycledWasteKg: round(totals.recyclable),
+      totalRevenue: currency ? round(revenueTotals.get(currency)) : 0, currency,
+    },
+    charts: {
+      monthlyCollectionRequests: months.map((month) => ({ ...month, requests: requestMonths.get(month.key) ?? 0 })),
+      monthlyRevenue: months.map((month) => ({ ...month, revenue: round(revenueMonths.get(month.key)) })),
+      wasteCategoryDistribution: (data.categories ?? []).slice(0, 8).map((row) => ({ name: row._id, value: row.count })),
+      recyclingDistribution: [{ name: "Recycled", value: round(totals.recyclable) }, { name: "Non-recycled", value: round(totals.nonRecyclable) }],
+      requestStatusDistribution: distribution(data.status),
+    },
+    analytics: {
+      categoryWeights: (data.categories ?? []).map((row) => ({ name: row._id, weightKg: round(row.weight), items: row.count })),
+      monthlyCollection: months.map((month) => {
+        const row = (data.monthlyCollection ?? []).find((item) => item._id === month.key);
+        return { ...month, requests: row?.requests ?? 0, weightKg: round(row?.weight) };
+      }),
+      revenueByCurrency,
+      monthlyRevenueByCurrency: (data.revenue ?? []).filter((row) => row._id.month >= monthKey(firstMonth))
+        .map((row) => ({ month: row._id.month, currency: row._id.currency, amount: round(row.amount) })),
+      areas: (data.areas ?? []).map((row) => ({ name: row._id, requests: row.requests, collected: row.collected, weightKg: round(row.weight) })),
+      centers: (data.centers ?? []).map((row) => ({ id: row._id, name: row.name || row._id, requests: row.requests,
+        recyclableKg: round(row.recyclable), nonRecyclableKg: round(row.nonRecyclable) })),
+    },
+  };
+}
+
 app.get("/api/admin/dashboard/overview", requireRole("admin"), async (_request, response) => {
   response.set("Cache-Control", "no-store");
-
   try {
-    const [users, requests] = await Promise.all([
-      mongoDatabase.collection("user").find({}).project({ role: 1 }).toArray(),
-      mongoDatabase.collection("collectionRequests").find({}).toArray(),
-    ]);
-    const stats = {
-      totalCustomers: users.filter((user) => firstText(user.role).toLowerCase() === "customer").length,
-      totalOperators: users.filter((user) => firstText(user.role).toLowerCase() === "operator").length,
-      totalCollectionRequests: requests.length,
-      pendingRequests: 0,
-      scheduledPickups: 0,
-      completedRequests: 0,
-      totalWasteCollectedKg: 0,
-      totalRecycledWasteKg: 0,
-      totalRevenue: 0,
-      currency: null,
-    };
-    const monthCount = 12;
-    const firstMonth = new Date();
-    firstMonth.setDate(1);
-    firstMonth.setHours(0, 0, 0, 0);
-    firstMonth.setMonth(firstMonth.getMonth() - (monthCount - 1));
-    const monthly = Array.from({ length: monthCount }, (_, index) => {
-      const date = new Date(firstMonth.getFullYear(), firstMonth.getMonth() + index, 1);
-      const key = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`;
-      return { key, month: date.toLocaleString("en", { month: "short" }), requests: 0, revenue: 0 };
-    });
-    const monthlyByKey = new Map(monthly.map((row) => [row.key, row]));
-    const statusCounts = new Map();
-    const categoryCounts = new Map();
-    let recycledWeightKg = 0;
-    let nonRecycledWeightKg = 0;
-    const currencies = new Set();
-
-    for (const record of requests) {
-      const status = requestStatus(record) || "unknown";
-      const normalizedStatus = status.toUpperCase().replace(/\s+/g, "_");
-      statusCounts.set(normalizedStatus, (statusCounts.get(normalizedStatus) ?? 0) + 1);
-      if (["requested", "pending", "awaiting approval", "pending approval"].includes(status)) stats.pendingRequests += 1;
-      if (["scheduled", "pickup scheduled", "confirmed"].includes(status)) stats.scheduledPickups += 1;
-      if (["completed", "done"].includes(status)) stats.completedRequests += 1;
-
-      const createdAt = requestDate(record.createdAt ?? record.requestedAt);
-      const requestsMonth = createdAt ? monthlyByKey.get(createdAt.slice(0, 7)) : null;
-      if (requestsMonth) requestsMonth.requests += 1;
-
-      const items = requestCategories(record);
-      const isCollected = ["collected", "completed", "awaiting payment", "paid"].includes(status);
-      for (const item of items) {
-        const actual = optionalAmount(item.actualWeightKg);
-        categoryCounts.set(item.name, (categoryCounts.get(item.name) ?? 0) + 1);
-        if (isCollected) stats.totalWasteCollectedKg += actual ?? 0;
-        const recycling = item.recycling ?? {};
-        recycledWeightKg += optionalAmount(recycling.recyclableWeightKg, recycling.recycledWeightKg) ?? 0;
-        nonRecycledWeightKg += optionalAmount(recycling.nonRecyclableWeightKg) ?? 0;
-      }
-      if (isCollected && !items.some((item) => optionalAmount(item.actualWeightKg) !== null)) {
-        stats.totalWasteCollectedKg += optionalAmount(record.actualTotalWeightKg, record.totalWeightKg, record.collectedWeightKg, record.actualWeightKg) ?? 0;
-      }
-
-      if (isRequestPaid(record)) {
-        const amount = optionalAmount(record.amountPaid, record.paidAmount, record.totalAmountPaid, record.paymentAmount, record.feePaid, record.payment?.amount)
-          ?? optionalAmount(record.finalCollectionFee, record.finalFee, record.collectionFee, record.totalFee, record.finalAmount)
-          ?? 0;
-        stats.totalRevenue += amount;
-        const currency = firstText(record.paymentCurrency, record.currency, record.payment?.currency);
-        if (currency) currencies.add(currency);
-        const paidAt = requestDate(record.paidAt ?? record.paymentDate ?? record.payment?.paidAt ?? record.payment?.createdAt ?? record.updatedAt);
-        const revenueMonth = paidAt ? monthlyByKey.get(paidAt.slice(0, 7)) : null;
-        if (revenueMonth) revenueMonth.revenue += amount;
-      }
-    }
-
-    stats.totalRevenue = Math.round(stats.totalRevenue * 100) / 100;
-    stats.totalWasteCollectedKg = Math.round(stats.totalWasteCollectedKg * 100) / 100;
-    stats.totalRecycledWasteKg = Math.round(recycledWeightKg * 100) / 100;
-    stats.currency = currencies.size === 1 ? [...currencies][0] : null;
-    const distribution = (entries) => [...entries.entries()].map(([name, value]) => ({ name, value: Math.round(value * 100) / 100 })).sort((a, b) => b.value - a.value);
-
-    return response.json({
-      stats,
-      charts: {
-        monthlyCollectionRequests: monthly.map(({ key, month, requests: count }) => ({ key, month, requests: count })),
-        monthlyRevenue: monthly.map(({ key, month, revenue }) => ({ key, month, revenue: Math.round(revenue * 100) / 100 })),
-        wasteCategoryDistribution: distribution(categoryCounts).slice(0, 8),
-        recyclingDistribution: [
-          { name: "Recycled", value: Math.round(recycledWeightKg * 100) / 100 },
-          { name: "Non-recycled", value: Math.round(nonRecycledWeightKg * 100) / 100 },
-        ],
-        requestStatusDistribution: distribution(statusCounts),
-      },
-    });
+    return response.json(await adminDashboardAggregates());
   } catch (error) {
-    console.error("Failed to load Admin dashboard overview.", error);
+    console.error("Failed to load Admin dashboard aggregates.", error);
     return response.status(503).json({ message: "The Admin dashboard is temporarily unavailable." });
   }
 });
@@ -3051,12 +3131,17 @@ app.get("/api/admin/dashboard/overview", requireRole("admin"), async (_request, 
 app.get("/api/admin/requests", requireRole("admin"), async (request, response) => {
   response.set("Cache-Control", "no-store");
   try {
-    const [records, users] = await Promise.all([
-      mongoDatabase.collection("collectionRequests").find({}).sort({ updatedAt: -1, createdAt: -1 }).toArray(),
-      mongoDatabase.collection("user").find({}).project({ name: 1, email: 1, phoneNumber: 1, role: 1, isActive: 1 }).toArray(),
-    ]);
+    const collection = mongoDatabase.collection("collectionRequests");
+    const listPage = request.query.page ? await collectionListPage(collection, {}, request.query) : null;
+    const records = listPage?.records ?? await collection.find({}).sort({ updatedAt: -1, createdAt: -1 }).toArray();
+    const ids = [...new Set(records.flatMap((record) => [
+      firstText(record.customerId?.toString?.(), record.userId?.toString?.(), record.customer_id?.toString?.(), record.customer?.userId?.toString?.(), record.customer?.id?.toString?.()),
+    ]).filter(Boolean))];
+    const users = ids.length ? await mongoDatabase.collection("user")
+      .find({ _id: { $in: [...ids, ...ids.filter(ObjectId.isValid).map((id) => new ObjectId(id))] } })
+      .project({ name: 1, email: 1, phoneNumber: 1 }).toArray() : [];
     const usersById = new Map(users.map((user) => [String(user._id), user]));
-    return response.json({ requests: records.map((record) => ({
+    return response.json({ ...(listPage ? { pagination: listPage.pagination } : {}), requests: records.map((record) => ({
       id: String(record._id),
       requestNumber: firstText(record.requestNumber, record.referenceNumber, record.trackingId) || String(record._id),
       status: canonicalRequestStatus(record.status, record.requestStatus, record.collectionStatus),
