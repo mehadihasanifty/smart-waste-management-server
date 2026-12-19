@@ -232,6 +232,14 @@ function operatorAssignmentFilter(operatorId) {
   };
 }
 
+// Better Auth's Mongo adapter exposes IDs as strings but stores default IDs as
+// BSON ObjectIds. Raw Mongo lookups must support both representations.
+function userDocumentIdFilter(userId) {
+  const ids = [userId];
+  if (typeof userId === "string" && ObjectId.isValid(userId)) ids.push(new ObjectId(userId));
+  return { _id: { $in: ids } };
+}
+
 function requestStatusFilter(status) {
   const statusAliases = {
     REQUESTED: ["requested", "pending", "awaiting approval", "pending approval"],
@@ -653,7 +661,7 @@ const auth = betterAuth({
       create: {
         before: async (session) => {
           const user = await mongoDatabase.collection("user").findOne(
-            { _id: session.userId },
+            userDocumentIdFilter(session.userId),
             { projection: { isActive: 1 } },
           );
           if (user?.isActive === false) return false;
@@ -733,9 +741,13 @@ async function requireAuth(request, response, next) {
   }
 
   try {
-    const { payload } = await auth.api.verifyJWT({
+    const verification = await auth.api.verifyJWT({
       body: { token: match[1], issuer: betterAuthUrl },
     });
+    const payload = verification?.payload;
+    if (!payload) {
+      return response.status(401).json({ message: "The authentication token is invalid or expired." });
+    }
     const role = typeof payload.role === "string" ? payload.role.toLowerCase() : "";
     const audiences = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
 
@@ -748,7 +760,7 @@ async function requireAuth(request, response, next) {
     }
 
     const account = await mongoDatabase.collection("user").findOne(
-      { _id: payload.sub },
+      userDocumentIdFilter(payload.sub),
       { projection: { isActive: 1 } },
     );
     if (!account) return response.status(401).json({ message: "This account is no longer available." });
