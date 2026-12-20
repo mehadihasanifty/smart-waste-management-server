@@ -3989,8 +3989,15 @@ app.use((_request, response) => {
   response.status(404).json({ message: "Route not found." });
 });
 
+// Connect once per process/runtime. On Vercel this runs on cold start.
 await mongoClient.connect();
 
-app.listen(port, () => {
-  console.log(`Wastoria API listening on port ${port}`);
-});
+// Export the Express app so Vercel binds the complete route tree, including
+// Better Auth's /api/auth/* endpoints, to its Node.js function.
+export default app;
+
+if (!process.env.VERCEL) {
+  app.listen(port, () => {
+    console.log(`Wastoria API listening on port ${port}`);
+  });
+}
