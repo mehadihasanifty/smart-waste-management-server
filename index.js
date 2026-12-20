@@ -1548,6 +1548,15 @@ app.delete("/api/admin/categories/:id", requireRole("admin"), async (request, re
   }
 });
 
+app.get("/", (_request, response) => {
+  response.json({
+    name: "Wastoria API",
+    status: "ok",
+    message: "Smart Waste Management API is running.",
+    health: "/api/health",
+  });
+});
+
 app.get("/api/health", (_request, response) => {
   response.json({ status: "ok" });
 });
@@ -3965,6 +3974,10 @@ app.get("/api/private/me", requireAuth, (request, response) => {
 app.use("/api/customer", requireRole("customer"));
 app.use("/api/operator", requireRole("operator"));
 app.use("/api/admin", requireRole("admin"));
+
+app.use((_request, response) => {
+  response.status(404).json({ message: "Route not found." });
+});
 
 await mongoClient.connect();
 
