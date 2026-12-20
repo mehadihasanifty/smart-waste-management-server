@@ -617,6 +617,11 @@ const apiJwtAudience = "greenloop-api";
 const googleClientId = process.env.GOOGLE_CLIENT_ID;
 const googleClientSecret = process.env.GOOGLE_CLIENT_SECRET;
 const frontendUrl = process.env.FRONTEND_URL ?? "http://localhost:3000";
+const allowedFrontendOrigins = [...new Set([
+  frontendUrl,
+  "https://smart-waste-management-client-pi.vercel.app",
+  ...(process.env.FRONTEND_ORIGINS ?? "").split(",").map((origin) => origin.trim()).filter(Boolean),
+].map((origin) => origin.replace(/\/+$/, "")))];
 const stripeClient = process.env.STRIPE_SECRET_KEY ? new Stripe(process.env.STRIPE_SECRET_KEY) : null;
 const stripeWebhookSecret = process.env.STRIPE_WEBHOOK_SECRET ?? "";
 
@@ -624,7 +629,7 @@ const auth = betterAuth({
   appName: "Greenloop",
   baseURL: betterAuthUrl,
   secret: requiredEnv("BETTER_AUTH_SECRET"),
-  trustedOrigins: [frontendUrl],
+  trustedOrigins: allowedFrontendOrigins,
   database: mongodbAdapter(mongoDatabase, { client: mongoClient, transaction: false }),
   emailAndPassword: {
     enabled: true,
@@ -809,7 +814,12 @@ function requireRole(...allowedRoles) {
 
 app.use(
   cors({
-    origin: frontendUrl,
+    origin(origin, callback) {
+      // Requests without an Origin header (health checks, server-to-server) are
+      // not browser CORS requests. Browser origins must match an explicit entry.
+      if (!origin || allowedFrontendOrigins.includes(origin.replace(/\/+$/, ""))) return callback(null, true);
+      return callback(new Error("Origin is not allowed by CORS."));
+    },
     credentials: true,
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allowedHeaders: ["Content-Type", "Authorization"],
