@@ -765,7 +765,7 @@ const app = express();
 const port = Number(process.env.PORT ?? 5000);
 const wasteImageUpload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 3 * 1024 * 1024, files: 12, fields: 8, parts: 20 },
+  limits: { fileSize: 20 * 1024 * 1024, files: 12, fields: 8, parts: 20 },
   fileFilter: (_request, file, callback) => {
     const supportedTypes = ["image/jpeg", "image/png", "image/webp"];
     if (!supportedTypes.includes(file.mimetype)) {
@@ -780,7 +780,7 @@ function parseWasteRequestUploads(request, response, next) {
   wasteImageUpload.array("categoryImages", 12)(request, response, (error) => {
     if (!error) return next();
     const message = error instanceof multer.MulterError && error.code === "LIMIT_FILE_SIZE"
-      ? "Each waste image must be 3 MB or smaller."
+      ? "Each waste image must be 20 MB or smaller."
       : error.message || "The uploaded files could not be processed.";
     return response.status(400).json({ message });
   });
@@ -790,7 +790,7 @@ function parseCollectionProofUpload(request, response, next) {
   wasteImageUpload.single("collectionProof")(request, response, (error) => {
     if (!error) return next();
     const message = error instanceof multer.MulterError && error.code === "LIMIT_FILE_SIZE"
-      ? "Collection proof image must be 3 MB or smaller."
+      ? "Collection proof image must be 20 MB or smaller."
       : error.message || "The collection proof image could not be processed.";
     return response.status(400).json({ message });
   });
@@ -1071,7 +1071,7 @@ function parseCategoryImageUpload(request, response, next) {
   wasteImageUpload.single("categoryImage")(request, response, (error) => {
     if (!error) return next();
     const message = error instanceof multer.MulterError && error.code === "LIMIT_FILE_SIZE"
-      ? "Category image must be 3 MB or smaller."
+      ? "Category image must be 20 MB or smaller."
       : error.message || "The category image could not be processed.";
     return response.status(400).json({ message });
   });
