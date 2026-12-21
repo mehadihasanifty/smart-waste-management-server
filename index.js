@@ -620,7 +620,11 @@ const googleClientSecret = process.env.GOOGLE_CLIENT_SECRET;
 if (!googleClientId || !googleClientSecret) {
   console.warn("Google social sign-in is disabled because GOOGLE_CLIENT_ID and/or GOOGLE_CLIENT_SECRET are missing.");
 }
-const frontendUrl = process.env.FRONTEND_URL ?? "http://localhost:3000";
+const frontendUrl = process.env.FRONTEND_URL ?? (
+  process.env.VERCEL_ENV
+    ? "https://smart-waste-management-client-pi.vercel.app"
+    : "http://localhost:3000"
+);
 const allowedFrontendOrigins = [...new Set([
   frontendUrl,
   "https://smart-waste-management-client-pi.vercel.app",
@@ -742,6 +746,7 @@ const auth = betterAuth({
           google: {
             clientId: googleClientId,
             clientSecret: googleClientSecret,
+            redirectURI: `${frontendUrl.replace(/\/+$/, "")}/api/auth/callback/google`,
           },
         },
       }
