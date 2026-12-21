@@ -11,6 +11,8 @@ import { toNodeHandler } from "better-auth/node";
 import { GridFSBucket, MongoClient, ObjectId } from "mongodb";
 import multer from "multer";
 import Stripe from "stripe";
+import mongoose from "mongoose";
+import { createWasteCategoryModel } from "./models/waste-category.js";
 
 // Cloudinary's package reads CLOUDINARY_URL during module initialization and
 // throws for malformed values. Ignore that value and use the individual
@@ -613,6 +615,12 @@ function numericInput(value) {
 
 const mongoClient = new MongoClient(requiredEnv("MONGODB_URI"));
 const mongoDatabase = mongoClient.db("smart-waste-management");
+const mongooseConnection = mongoose.createConnection(requiredEnv("MONGODB_URI"), {
+  dbName: "smart-waste-management",
+  maxPoolSize: 5,
+  autoIndex: false,
+});
+const WasteCategory = createWasteCategoryModel(mongooseConnection);
 const betterAuthUrl = requiredEnv("BETTER_AUTH_URL").replace(/\/+$/, "");
 const apiJwtAudience = "greenloop-api";
 const googleClientId = process.env.GOOGLE_CLIENT_ID;
@@ -983,10 +991,9 @@ app.get("/api/categories", async (_request, response) => {
   response.set("Cache-Control", "no-store");
 
   try {
-    const records = await mongoDatabase
-      .collection("categories")
+    const records = await WasteCategory
       .find(activeCategoryFilter)
-      .project({
+      .select({
         name: 1,
         categoryName: 1,
         slug: 1,
@@ -1018,7 +1025,8 @@ app.get("/api/categories", async (_request, response) => {
         currency: 1,
       })
       .sort({ name: 1, categoryName: 1 })
-      .toArray();
+      .lean()
+      .exec();
 
     response.json({ categories: records.map(toPublicCategory).filter(Boolean) });
   } catch (error) {
@@ -4026,6 +4034,7 @@ app.use((_request, response) => {
 
 // Connect once per process/runtime. On Vercel this runs on cold start.
 await mongoClient.connect();
+await mongooseConnection.asPromise();
 
 // Export the Express app so Vercel binds the complete route tree, including
 // Better Auth's /api/auth/* endpoints, to its Node.js function.

@@ -84,7 +84,7 @@ Payment has its own status: `UNPAID`, `PENDING`, `PAID`, or `FAILED`. The API ke
 | --- | --- |
 | Runtime | Node.js, ES modules |
 | HTTP | Express 5 |
-| Database | MongoDB; Better Auth adapter and platform records use `smart-waste-management` |
+| Database | MongoDB; Mongoose model for the public waste-category catalog, native driver for other platform operations and Better Auth |
 | Auth | Better Auth, Better Auth JWT plugin, `jose` verification |
 | Validation/uploads | Zod and Multer |
 | Integrations | Stripe, Google Gemini, Cloudinary |
@@ -126,7 +126,7 @@ GOOGLE_CLIENT_SECRET=
 STRIPE_SECRET_KEY=
 STRIPE_WEBHOOK_SECRET=
 
-# Optional recycling assistant:
+# Mandatory recycling assistant:
 GEMINI_API_KEY=
 GEMINI_MODEL=gemini-3.5-flash-lite
 
@@ -216,6 +216,27 @@ Protected endpoints require a valid Better Auth JWT. The server also checks the 
 
 For production, register `<FRONTEND_URL>/api/auth/callback/google` as the Google OAuth authorized redirect URI. The browser calls the client-origin proxy; the server keeps provider credentials private.
 
+## Create the first Admin account
+
+Public registration is intentionally limited to `customer` and `operator` roles. Do not try to create an Admin by changing a request payload or by adding an Admin option to the public registration form. If the platform owner already has an account, use that existing account; do not register another one. A trusted database owner can grant it the Admin role once:
+
+1. Deploy the API with the production `MONGODB_URI` and `BETTER_AUTH_SECRET` configured. Keep database credentials private.
+2. Confirm the existing account can sign in and note the exact email address used by that account.
+3. In MongoDB Atlas Data Explorer or MongoDB Compass, open the database selected by `MONGODB_URI`, then its `user` collection. Find that existing account by its exact email address and confirm that exactly one document matches.
+4. If its role is not already `admin`, edit only that user document’s `role` field to the lowercase string `admin`. Ensure `isActive` is `true` (or set it to `true` if it is explicitly `false`). Leave the user ID, email, credential/account documents, and password fields untouched.
+5. Sign out of the client and sign back in so Better Auth issues a token with the current role. Open `/admin/dashboard` and confirm the Admin dashboard loads. If the existing account already has role `admin`, no database change is needed.
+
+With `mongosh`, the update is equivalent to the following after selecting the correct database and replacing the placeholder with the exact account email:
+
+```javascript
+db.user.updateOne(
+  { email: "owner@example.com" },
+  { $set: { role: "admin", isActive: true } }
+)
+```
+
+Use this update only for the existing owner account when it is not already an Admin. Continue only when the result reports `matchedCount: 1`; `modifiedCount: 0` means the account already had the requested values. If no document matches or more than one account appears, stop and resolve the account/database selection first. Do not put this operation in a public API, client code, seed script committed with credentials, or a deployment hook. After this one-time promotion, use the Admin workspace to create operator accounts; customer and operator accounts should not be promoted through public signup.
+
 ## Deploy on Vercel
 
 1. Configure the server project's environment variables.
@@ -223,7 +244,9 @@ For production, register `<FRONTEND_URL>/api/auth/callback/google` as the Google
 3. Set the client project's `NEXT_PUBLIC_API_URL` to this API origin.
 4. Set the server's `FRONTEND_URL` to the deployed client origin and add preview origins if needed.
 5. Register the production Google callback URI in Google Cloud Console.
-6. Redeploy both projects after environment or routing changes.
+6. Set `GEMINI_API_KEY` in the server deployment environment. `GEMINI_MODEL` is optional because the API has a default model; use a model ID supported by the Gemini API.
+7. Redeploy the server after changing its environment. Verify `GET /api/health`, then send one normal question in the deployed `/assistant` page to confirm Gemini is reachable. A healthy API health response alone does not validate the Gemini key or model.
+8. Redeploy the client after client environment or routing changes.
 
 ## Local commands
 
