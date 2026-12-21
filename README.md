@@ -110,11 +110,11 @@ Create a server-side `.env` in this repository:
 
 ```env
 PORT=5000
-MONGODB_URI=mongodb+srv://<user>:<password>@<cluster>/?retryWrites=true&w=majority
-BETTER_AUTH_SECRET=<long-random-secret-at-least-32-characters>
-BETTER_AUTH_URL=http://localhost:5000
+MONGODB_URI=
+BETTER_AUTH_SECRET=
+BETTER_AUTH_URL=
 
-FRONTEND_URL=http://localhost:3000
+FRONTEND_URL=
 # Optional comma-separated additional origins:
 FRONTEND_ORIGINS=
 
