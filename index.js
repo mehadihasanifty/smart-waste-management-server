@@ -4,6 +4,7 @@ import { Readable } from "node:stream";
 import cors from "cors";
 import express from "express";
 import { betterAuth } from "better-auth";
+import { APIError } from "better-auth/api";
 import { jwt } from "better-auth/plugins";
 import { mongodbAdapter } from "better-auth/adapters/mongodb";
 import { toNodeHandler } from "better-auth/node";
@@ -616,6 +617,9 @@ const betterAuthUrl = requiredEnv("BETTER_AUTH_URL").replace(/\/+$/, "");
 const apiJwtAudience = "greenloop-api";
 const googleClientId = process.env.GOOGLE_CLIENT_ID;
 const googleClientSecret = process.env.GOOGLE_CLIENT_SECRET;
+if (!googleClientId || !googleClientSecret) {
+  console.warn("Google social sign-in is disabled because GOOGLE_CLIENT_ID and/or GOOGLE_CLIENT_SECRET are missing.");
+}
 const frontendUrl = process.env.FRONTEND_URL ?? "http://localhost:3000";
 const allowedFrontendOrigins = [...new Set([
   frontendUrl,
@@ -685,7 +689,12 @@ const auth = betterAuth({
             userDocumentIdFilter(session.userId),
             { projection: { isActive: 1 } },
           );
-          if (user?.isActive === false) return false;
+          if (user?.isActive === false) {
+            throw new APIError("FORBIDDEN", {
+              message: "This account is inactive. Contact Wastoria support.",
+            });
+          }
+          return { data: session };
         },
       },
     },
@@ -693,15 +702,36 @@ const auth = betterAuth({
       create: {
         before: async (user) => {
           const selectedRole = typeof user.role === "string" ? user.role.toLowerCase() : "customer";
-          if (!["customer", "operator"].includes(selectedRole)) return false;
-          if (!isAllowedProfileImage(user.image)) return false;
+          if (!["customer", "operator"].includes(selectedRole)) {
+            throw new APIError("BAD_REQUEST", {
+              message: "Public accounts can only be customers or operators.",
+            });
+          }
+          if (!isAllowedProfileImage(user.image)) {
+            throw new APIError("BAD_REQUEST", {
+              message: "The profile image must be a supported image URL.",
+            });
+          }
           return { data: { ...user, role: selectedRole, isActive: true } };
         },
       },
       update: {
         before: async (user) => {
-          if (Object.hasOwn(user, "role")) return false;
-          if (!isAllowedProfileImage(user.image)) return false;
+          if (
+            Object.hasOwn(user, "role") ||
+            Object.hasOwn(user, "isActive") ||
+            Object.hasOwn(user, "operatorCreatedBy")
+          ) {
+            throw new APIError("FORBIDDEN", {
+              message: "Account role and access settings cannot be changed from profile updates.",
+            });
+          }
+          if (!isAllowedProfileImage(user.image)) {
+            throw new APIError("BAD_REQUEST", {
+              message: "The profile image must be a supported image URL.",
+            });
+          }
+          return { data: user };
         },
       },
     },
