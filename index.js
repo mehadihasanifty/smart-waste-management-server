@@ -3104,13 +3104,14 @@ app.get("/api/operator/recycling", requireRole("operator"), async (request, resp
   response.set("Cache-Control", "no-store");
   try {
     const database = mongoDatabase;
-    const [records, centers] = await Promise.all([
+    const [records, centers, areas] = await Promise.all([
       database.collection("collectionRequests")
         .find(operatorAssignmentFilter(request.authUser.id))
         .project({ requestNumber: 1, referenceNumber: 1, trackingId: 1, status: 1, requestStatus: 1, collectionStatus: 1, paymentStatus: 1, payment: 1, isPaid: 1, items: 1, categoryName: 1, wasteCategory: 1, category: 1, wasteType: 1, updatedAt: 1 })
         .sort({ updatedAt: -1, createdAt: -1 })
         .toArray(),
       database.collection("recyclingCenters").find(activeRecyclingCenterFilter).project({ name: 1, centerName: 1, title: 1, city: 1, address: 1 }).sort({ name: 1 }).toArray(),
+      database.collection("serviceAreas").find({}).project({ name: 1, areaName: 1, title: 1, label: 1, city: 1, cityName: 1, district: 1, region: 1 }).sort({ city: 1, name: 1 }).toArray(),
     ]);
 
     const requests = records
@@ -3132,12 +3133,15 @@ app.get("/api/operator/recycling", requireRole("operator"), async (request, resp
 
     return response.json({
       requests,
-      recyclingCenters: centers.map((center) => ({
-        id: String(center._id),
-        name: firstText(center.name, center.centerName, center.title) || "Recycling center",
-        city: firstText(center.city),
-        address: firstText(center.address),
-      })),
+      recyclingCenters: [
+        ...areas.map(toPublicServiceArea).filter(Boolean).map((area) => ({ ...area, address: "" })),
+        ...centers.map((center) => ({
+          id: String(center._id),
+          name: firstText(center.name, center.centerName, center.title) || "Recycling center",
+          city: firstText(center.city),
+          address: firstText(center.address),
+        })),
+      ],
     });
   } catch (error) {
     console.error("Failed to load operator recycling queue.", error);
@@ -3195,17 +3199,36 @@ app.post("/api/operator/recycling/:id", requireRole("operator"), async (request,
 
       const processingNotes = typeof submitted.processingNotes === "string" ? submitted.processingNotes.trim() : "";
       if (processingNotes.length > 1000) return response.status(400).json({ message: "Processing notes must be 1,000 characters or fewer." });
+      const recyclingCenterName = typeof submitted.recyclingCenterName === "string" ? submitted.recyclingCenterName.trim() : "";
+      const recyclingCenterAddress = typeof submitted.recyclingCenterAddress === "string" ? submitted.recyclingCenterAddress.trim() : "";
+      if (recyclingCenterName.length > 160) return response.status(400).json({ message: "Recycling center name must be 160 characters or fewer." });
+      if (recyclingCenterAddress.length > 300) return response.status(400).json({ message: "Recycling center address must be 300 characters or fewer." });
       const centerId = typeof submitted.recyclingCenterId === "string" ? submitted.recyclingCenterId.trim() : "";
       let recyclingCenter = null;
       if (centerId) {
         const centerFilter = ObjectId.isValid(centerId) ? { _id: new ObjectId(centerId) } : { centerId };
         const center = await centers.findOne({ $and: [activeRecyclingCenterFilter, centerFilter] }, { projection: { name: 1, centerName: 1, title: 1, city: 1, address: 1 } });
-        if (!center) return response.status(400).json({ message: "Choose an active recycling center from the list." });
+        if (center) {
+          recyclingCenter = {
+            id: String(center._id),
+            name: firstText(center.name, center.centerName, center.title) || "Recycling center",
+            city: firstText(center.city),
+            address: firstText(center.address),
+          };
+        } else {
+          const serviceArea = ObjectId.isValid(centerId)
+            ? await database.collection("serviceAreas").findOne({ _id: new ObjectId(centerId) })
+            : null;
+          const publicArea = serviceArea ? toPublicServiceArea(serviceArea) : null;
+          if (!publicArea) return response.status(400).json({ message: "Choose a listed Admin service area or recycling center." });
+          recyclingCenter = { ...publicArea, address: "" };
+        }
+      } else if (recyclingCenterName || recyclingCenterAddress) {
         recyclingCenter = {
-          id: String(center._id),
-          name: firstText(center.name, center.centerName, center.title) || "Recycling center",
-          city: firstText(center.city),
-          address: firstText(center.address),
+          id: null,
+          name: recyclingCenterName || "Recycling center",
+          city: "",
+          address: recyclingCenterAddress,
         };
       }
 
