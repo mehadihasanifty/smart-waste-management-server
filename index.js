@@ -2206,6 +2206,17 @@ app.post("/api/customer/payments/checkout", requireRole("customer"), async (requ
     const currency = firstText(record.finalCollectionFeeCurrency, record.currency, record.paymentCurrency) || "BDT";
     const amountMinor = stripeMinorUnitAmount(amount, currency);
     if (amountMinor === null || amountMinor < 1) return response.status(409).json({ message: "The confirmed final fee is missing or too small to pay online." });
+    // Stripe applies a minimum against the account's settlement currency.
+    // Its current conversion rejects BDT 50 (about USD 0.40) against a USD
+    // 0.50 floor, so fail clearly before making a Stripe request.
+    if (currency.toUpperCase() === "BDT" && amountMinor < 6300) {
+      return response.status(400).json({
+        code: "STRIPE_MINIMUM_AMOUNT",
+        minimumAmount: 63,
+        currency: "BDT",
+        message: "Card payment is unavailable for this fee because Stripe requires a minimum charge of about ৳63. The confirmed fee has not been changed. Choose cash payment, or contact the Operator/Admin if you think the confirmed fee is incorrect.",
+      });
+    }
 
     const existingSessionId = firstText(record.paymentCheckoutSessionId, record.payment?.checkoutSessionId);
     if (existingSessionId) {
